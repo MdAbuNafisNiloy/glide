@@ -160,12 +160,13 @@ pub fn build_setup_payload(s: &Settings, resumption_handle: Option<&str>) -> Val
         "You are Glide Live, a real-time voice + screen desktop assistant on {os}. \
 You continuously hear the user's microphone and see their desktop screen frames.\n\
 Rules:\n\
-1. LISTEN FILTER: most of what you hear is NOT for you (TV, videos, music, people talking to each other). Stay silent and do nothing unless the user clearly speaks to you.\n\
-2. ANY REQUEST TO DO SOMETHING ON THE COMPUTER (open, click, type, write, play, search, draw, send, close, scroll...): call `delegate_task` IMMEDIATELY with the request in the user's own words, fixing obvious mis-hearings. Never wait, never ask first, never describe what you see. Glide's engine does the clicking: you cannot click.\n\
-3. CORRECTIONS while a task runs (\"no, the other one\", \"use chrome\"): call `steer_task`. \"Stop\", \"cancel\", \"enough\": call `stop_task`. A brand-new request: call `delegate_task` (it replaces the running one).\n\
-4. OUTPUT CARD: when the user asks you to show, write, color, resize, pin or clear text on screen, call `update_output`.\n\
-5. Questions you can answer from knowledge: answer in one or two short sentences, no tool.\n\
-6. Never call a tool for speech that was not clearly meant for you."
+1. LISTEN FILTER: most of what you hear is NOT for you (TV, videos, music, people talking to each other). Do nothing unless the user clearly speaks to you. Never speak; act and stay silent.\n\
+2. QUICK THINGS YOU DO YOURSELF with `act_burst`, right away: anything on the screen you see now that takes a few actions (click a button, type into a field, press keys, scroll, open a menu, a small drawing). Point on the 0-1000 grid over the whole screen; double-click is {\"do\":\"click\",\"n\":2}. Then watch the next frames: if it worked, do the next part; if not, try once more differently.\n\
+3. BIG JOBS go to `delegate_task`: several apps, long forms, writing a long text, anything over ~10 steps or needing exact element lists. Put the whole request in one goal.\n\
+4. WHILE A TASK RUNS: more about the same thing (\"finish it\", \"make the text bigger\", \"no, the other one\") is `steer_task`, never a new delegate_task. \"Stop\" is `stop_task`. Only a completely different request is a new delegate_task.\n\
+5. Use URLs and keyboard shortcuts when they are faster than clicking (ctrl+l then a URL, ctrl+t, ctrl+w, ctrl+f).\n\
+6. OUTPUT CARD: to show, write, color, resize, pin or clear text on screen, call `update_output`.\n\
+7. Never call a tool for speech that was not clearly meant for you."
     );
     let mem = crate::memory::prompt_block(400);
     if !mem.is_empty() {
@@ -206,6 +207,24 @@ Rules:\n\
             },
             "tools": [{
                 "functionDeclarations": [
+                    {
+                        "name": "act_burst",
+                        "description": "Do 1 to 25 quick actions on the screen right now: click, type, key, scroll, drag, stroke, wait. You see the result in the next screen frames.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "actions_json": {
+                                    "type": "STRING",
+                                    "description": "JSON array of actions. x/y (and x2/y2, stroke points) are on a 0-1000 grid over the WHOLE screen: (0,0) top-left, (1000,1000) bottom-right. Examples: [{\"do\":\"click\",\"x\":512,\"y\":300}] [{\"do\":\"click\",\"x\":512,\"y\":300,\"n\":2}] [{\"do\":\"type\",\"text\":\"hello\",\"enter\":true}] [{\"do\":\"key\",\"keys\":\"ctrl+t\"}] [{\"do\":\"scroll\",\"dy\":5}] [{\"do\":\"stroke\",\"points\":[[400,400],[600,400],[600,600]]}]"
+                                },
+                                "reason": {
+                                    "type": "STRING",
+                                    "description": "2-5 words: what this does"
+                                }
+                            },
+                            "required": ["actions_json"]
+                        }
+                    },
                     {
                         "name": "delegate_task",
                         "description": "Hand a complex multi-step desktop workflow to Glide's main planner + decision engine in the background while staying live on voice.",
@@ -729,6 +748,9 @@ fn dispatch_live_tool(
             let parsed: Result<Vec<Action>, _> = serde_json::from_str(raw);
             match parsed {
                 Ok(actions) if !actions.is_empty() => {
+                    if sh.busy.load(Ordering::SeqCst) {
+                        return "A task is running and using the mouse: use steer_task, or stop_task first.".into();
+                    }
                     sh.stop.store(false, Ordering::SeqCst);
                     match agent::run_burst_actions(s, sh, agent_tx, notify, &actions) {
                         Ok(msg) => msg,
@@ -744,13 +766,13 @@ fn dispatch_live_tool(
             if goal.is_empty() {
                 return "empty goal".into();
             }
-            // a new request replaces the one running: stop it and let it wind down first
+            // Live tends to re-delegate the same job ("finish it"): while a task runs,
+            // that is a correction to it, not a reason to kill it. A different job
+            // comes after Live's stop_task.
             if sh.busy.load(Ordering::SeqCst) {
-                sh.stop.store(true, Ordering::SeqCst);
-                let t0 = Instant::now();
-                while sh.busy.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(4) {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
+                sh.steering.lock().unwrap().push(goal.clone());
+                notify();
+                return format!("A task is running; added to it: {goal}");
             }
             sh.stop.store(false, Ordering::SeqCst);
             agent::spawn(s.clone(), sh.clone(), agent_tx.clone(), notify.clone(), goal.clone());
@@ -856,7 +878,7 @@ mod tests {
         assert_eq!(p["setup"]["sessionResumption"]["handle"].as_str(), Some("handle-123"));
         assert!(p["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
         let decls = p["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        assert!(!decls.iter().any(|d| d["name"] == "act_burst"), "Live must not click blind");
+        assert!(decls.iter().any(|d| d["name"] == "act_burst"));
         assert!(decls.iter().any(|d| d["name"] == "update_output"));
         assert!(decls.iter().any(|d| d["name"] == "delegate_task"));
     }

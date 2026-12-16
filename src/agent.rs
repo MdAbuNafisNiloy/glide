@@ -2092,7 +2092,10 @@ fn resolve_target_inner(cx: &Ctx, label: &str, o: &mut Obs) -> Option<(i32, i32,
             let (x, y) = e.center();
             return Some((x, y, e.name.clone()));
         }
-        if cx.stopped() || t0.elapsed() > Duration::from_millis(1600) {
+        // an app that lists no elements (canvas / web app like Photopea) won't
+        // grow one by waiting: go straight to looking at the pixels
+        let named = o.elems.iter().filter(|e| !e.name.trim().is_empty()).count();
+        if cx.stopped() || t0.elapsed() > Duration::from_millis(1600) || named < 3 {
             break;
         }
         let stop = || cx.stopped();
@@ -2241,6 +2244,21 @@ fn local_expect_met(expect: &str, ob: &Obs, prev_win: Option<u64>) -> bool {
 
 fn exec_timed(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &mut bool, goal: &str, log: &mut Vec<String>) -> Result<Flow> {
     let t = Instant::now();
+    // models say "double_click" / "right_click"; Glide says click with n / button
+    let mut a2;
+    let a = match a.kind.as_str() {
+        "double_click" | "doubleclick" | "dblclick" | "right_click" | "rightclick" | "triple_click" => {
+            a2 = a.clone();
+            match a.kind.as_str() {
+                "right_click" | "rightclick" => a2.button = Some("right".into()),
+                "triple_click" => a2.n = Some(3),
+                _ => a2.n = Some(2),
+            }
+            a2.kind = "click".into();
+            &a2
+        }
+        _ => a,
+    };
     let r = exec(cx, a, o, stale, typed_before, goal, log);
     Stats::add(&cx.stats.act_ms, t.elapsed().as_millis() as u64);
     Stats::add(&cx.stats.steps, 1);
@@ -2808,5 +2826,6 @@ pub fn run_burst_actions(
             }
         }
     }
-    Ok(if log.is_empty() { "done".into() } else { log.join("; ") })
+    let win = wm::active().filter(|w| w.pid != wm::own_pid()).map(|w| w.title).unwrap_or_default();
+    Ok(format!("{} | active window now: {}", if log.is_empty() { "done".to_string() } else { log.join("; ") }, plan::clip(&win, 80)))
 }
