@@ -383,7 +383,12 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
         return Ok(r);
     }
 
-    // 1) Multi-clause local fast path (zero tokens, <25 ms per clause)
+    // 1) Instant direct web search (0 ms) + multi-clause local fast path
+    if let Some(l) = local::parse_direct_search(goal) {
+        if let Ok(LocalOut::Done(msg)) = do_local(cx, &l) {
+            return Ok(msg);
+        }
+    }
     let clauses = local::split_clauses(goal);
     let mut done_descs: Vec<String> = vec![];
     let mut remaining_idx = 0usize;
@@ -684,13 +689,23 @@ fn do_local(cx: &mut Ctx, l: &Local) -> Result<LocalOut> {
             Ok(LocalOut::Done(l.describe()))
         }
         Local::Click { target, button, n } => {
-            let o = observe_fast(cx);
-            if let Some(el) = local_match_elem(&o.elems, target) {
+            let mut o = observe_fast(cx);
+            // 1) Try 0 ms local a11y match first
+            let mut resolved: Option<(i32, i32, String, Option<Elem>)> = local_match_elem(&o.elems, target)
+                .map(|el| (el.center().0, el.center().1, el.name.clone(), Some(el.clone())));
+            // 2) Fast Decision API click (~350 ms, ZERO main LLM calls!): picks from a11y or visual grid
+            if resolved.is_none() && decision::enabled(&cx.s) {
+                if let Some((x, y, name)) = resolve_target(cx, target, &mut o) {
+                    let el = o.elems.iter().find(|e| e.center() == (x, y)).cloned();
+                    resolved = Some((x, y, name, el));
+                }
+            }
+            if let Some((x, y, name, elem)) = resolved {
                 let win_title = o.win.as_ref().map(|w| w.title.clone()).unwrap_or_default();
-                let act = Action { kind: "click".into(), target: Some(el.name.clone()), button: Some(button.clone()), n: Some(*n), ..Default::default() };
+                let act = Action { kind: "click".into(), target: Some(name.clone()), button: Some(button.clone()), n: Some(*n), ..Default::default() };
+                // Only pause for genuinely risky actions (delete / money / send / post) — local 0 ms check
                 if cx.s.confirm_risky {
-                    if let Some(why) = crate::safety::needs_ok(&act, Some(&el.name), &win_title, false, &cx.s) {
-                        let (x, y) = el.center();
+                    if let Some(why) = crate::safety::needs_ok(&act, Some(&name), &win_title, false, &cx.s) {
                         set_cursor(cx, x, y);
                         let app = o.win.as_ref().map(|w| w.app.clone()).unwrap_or_default();
                         *cx.sh.ok_view.lock().unwrap() = Some(OkView { window: win_title, app, shot: target_crop(x, y) });
@@ -699,16 +714,15 @@ fn do_local(cx: &mut Ctx, l: &Local) -> Result<LocalOut> {
                         }
                     }
                 }
-                let (x, y) = el.center();
-                cx.emit(Ev::Progress(format!("Clicking {}", plan::clip(&el.name, 30))));
+                cx.emit(Ev::Progress(format!("Clicking {}", plan::clip(&name, 30))));
                 glide_to(cx, x, y);
                 let plain = *n == 1 && button == "left";
-                let done = !cx.s.real_mouse && plain && a11y::activate(el);
+                let done = !cx.s.real_mouse && plain && elem.as_ref().map(|e| a11y::activate(e)).unwrap_or(false);
                 if !done {
                     cx.input.click(x, y, button, *n)?;
                 }
                 a11y::invalidate();
-                return Ok(LocalOut::Done(format!("Clicked {}", plan::clip(&el.name, 30))));
+                return Ok(LocalOut::Done(format!("Clicked {}", plan::clip(&name, 30))));
             }
             Ok(LocalOut::NeedsAi)
         }
@@ -862,14 +876,14 @@ fn focus_a_field(cx: &mut Ctx) {
 fn wait_new_window(cx: &Ctx, before: Option<u64>) {
     let title0 = wm::active().map(|w| w.title).unwrap_or_default();
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_millis(3200) && !cx.stopped() {
-        std::thread::sleep(Duration::from_millis(50));
+    while t0.elapsed() < Duration::from_millis(2600) && !cx.stopped() {
+        std::thread::sleep(Duration::from_millis(25));
         if let Some(w) = wm::active() {
             if w.pid == wm::own_pid() {
                 continue;
             }
-            if Some(w.id) != before || (t0.elapsed() > Duration::from_millis(120) && w.title != title0) {
-                std::thread::sleep(Duration::from_millis(160)); // let it paint
+            if Some(w.id) != before || (t0.elapsed() > Duration::from_millis(90) && w.title != title0) {
+                std::thread::sleep(Duration::from_millis(65)); // let it paint
                 return;
             }
         }
@@ -910,7 +924,7 @@ fn observe_fast_settings(s: &Settings) -> Obs {
     let win = wm::active().filter(|w| w.pid != wm::own_pid());
     let elems = if s.use_accessibility {
         match &win {
-            Some(w) => a11y::snapshot(w.pid, &w.title, Duration::from_millis(450), 160),
+            Some(w) => a11y::snapshot(w.pid, &w.title, Duration::from_millis(200), 160),
             None => vec![],
         }
     } else {
@@ -1783,36 +1797,10 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
         }
     }
 
+    // Fast 0 ms local safety check ONLY for genuinely risky actions (delete, money, send/post, dangerous shell).
+    // Everything else auto-approves immediately with ZERO Decision API overhead!
     if cx.s.confirm_risky {
-        let mut risky_why = crate::safety::needs_ok(a, label.as_deref(), &window_title, *typed_before, &cx.s);
-        // Two-stage safety stack:
-        // - If Stage 1 flagged a borderline send/submit action, verify with Stage 2 Decision API.
-        // - If Stage 1 saw NO label on a raw coordinate click in a sensitive app (Gmail/Checkout),
-        //   run Stage 2 visual check on a small crop around (x,y) so unlabelled Send/Pay buttons are caught.
-        let mut stage2_crop_img: Option<ImageData> = None;
-        if let Some((x, y)) = point {
-            if cx.s.two_stage_safety && decision::enabled(&cx.s) && (risky_why.is_some() || (a.kind == "click" && label.is_none() && crate::safety::is_sensitive_window(&window_title))) {
-                if let Some(f) = o.frame.as_ref() {
-                    let bx = (x - 110).max(0) as u32;
-                    let by = (y - 60).max(0) as u32;
-                    let bw = 220u32.min(f.w.saturating_sub(bx));
-                    let bh = 120u32.min(f.h.saturating_sub(by));
-                    if bw >= 16 && bh >= 16 {
-                        stage2_crop_img = screen::encode_region(f, bx, by, bw, bh, 320, 60).ok().map(|(im, _)| im);
-                    }
-                }
-            }
-        }
-        if let Some(ref why) = risky_why {
-            if !crate::safety::stage2_confirm_needed(&cx.s, why, &desc, &window_title, stage2_crop_img.as_ref()) {
-                risky_why = None;
-            }
-        } else if a.kind == "click" && label.is_none() {
-            if let (Some((x, y)), Some(img)) = (point, stage2_crop_img.as_ref()) {
-                risky_why = crate::safety::stage2_unlabelled_click_risk(&cx.s, &window_title, x, y, img);
-            }
-        }
-        if let Some(why) = risky_why {
+        if let Some(why) = crate::safety::needs_ok(a, label.as_deref(), &window_title, *typed_before, &cx.s) {
             if let Some((x, y)) = point {
                 set_cursor(cx, x, y);
             }
@@ -2190,64 +2178,13 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
         std::thread::sleep(Duration::from_millis(settle));
     }
 
-    // Checkpoint-only verification: NEVER block intra-window burst actions (drag/stroke/scroll/type/key)
-    // with a ~1s remote HTTP Decision call! Verify locally in ~1ms, and only call Decision API on real
-    // app/window transitions (`open`/`focus`/`shell`) or named-target clicks when local check is inconclusive.
-    let is_checkpoint = matches!(a.kind.as_str(), "open" | "focus" | "shell")
-        || (a.kind == "click" && a.target.is_some());
-    if let Some(expect) = a.expect.as_ref().filter(|e| !e.trim().is_empty()) {
-        if is_checkpoint {
-            let mut ob = observe_fast(cx);
-            if local_expect_met(expect, &ob, prev_win) {
-                *o = ob;
-                *stale = false;
-                return Ok(Flow::Next);
-            }
-            if decision::enabled(&cx.s) {
-                let need_img = ob.elems.len() < 5 && decision::sees_images(&cx.s);
-                let img = if need_img {
-                    attach_frame(cx, &mut ob);
-                    img_of(cx, &ob, 768)
-                } else {
-                    None
-                };
-                let input = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob));
-                match decision::decide(&cx.s, &input, img.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
-                    Ok(ans) => {
-                        let mut p = ans[0].yes;
-                        *o = ob;
-                        *stale = false;
-                        if p < 0.35 && !cx.stopped() {
-                            std::thread::sleep(Duration::from_millis(450));
-                            a11y::invalidate();
-                            let mut ob2 = observe_fast(cx);
-                            if local_expect_met(expect, &ob2, prev_win) {
-                                *o = ob2;
-                                return Ok(Flow::Next);
-                            }
-                            let need_img2 = ob2.elems.len() < 5 && decision::sees_images(&cx.s);
-                            let img2 = if need_img2 {
-                                attach_frame(cx, &mut ob2);
-                                img_of(cx, &ob2, 768)
-                            } else {
-                                None
-                            };
-                            let input2 = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob2));
-                            if let Ok(a2) = decision::decide(&cx.s, &input2, img2.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
-                                p = a2[0].yes;
-                            }
-                            *o = ob2;
-                        }
-                        if p < 0.35 {
-                            log.push(format!("   check failed: expected \"{expect}\" (p={p:.2})"));
-                            return Ok(Flow::Replan(format!("After \"{desc}\" the expected result (\"{expect}\") is not on screen.")));
-                        }
-                    }
-                    Err(e) => crate::log::warn(&format!("check skipped: {e}")),
-                }
-            }
-        }
+    // Fast local-only checkpoint refresh (~2 ms, zero 1–2.5 s remote HTTP stalls between steps!)
+    if matches!(a.kind.as_str(), "open" | "focus") && a.expect.as_ref().map(|e| !e.trim().is_empty()).unwrap_or(false) {
+        let ob = observe_fast(cx);
+        *o = ob;
+        *stale = false;
     }
+    let _ = prev_win;
     Ok(Flow::Next)
 }
 

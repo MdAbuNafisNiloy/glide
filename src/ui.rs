@@ -141,19 +141,32 @@ enum Card {
 }
 
 impl Card {
+    fn width(&self) -> f32 {
+        match self {
+            Card::Approve(_) | Card::Waiting(_) => HUD.x,
+            Card::Reply(rep) => {
+                let longest = rep.text.split('\n').map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+                let est = longest * (rep.font_size * 0.56) + 46.0;
+                est.clamp(290.0, 520.0)
+            }
+        }
+    }
+
     fn height(&self) -> f32 {
         match self {
             Card::Approve(_) => REVIEW_H,
             Card::Waiting(_) => WAIT_H,
             Card::Reply(rep) => {
-                let chars_per_line = (560.0_f32 / (rep.font_size * 0.54)).max(16.0);
+                let inner_w = (self.width() - 36.0).max(180.0);
+                let chars_per_line = (inner_w / (rep.font_size * 0.55)).max(14.0);
                 let mut lines = 0.0f32;
                 for para in rep.text.split('\n') {
                     let len = para.chars().count().max(1) as f32;
                     lines += (len / chars_per_line).ceil();
                 }
-                let body_h = lines * (rep.font_size * 1.42);
-                (54.0 + body_h + 18.0).clamp(98.0, 340.0)
+                let title_h = if rep.title.is_empty() { 0.0 } else { 18.0 };
+                let body_h = lines * (rep.font_size * 1.38);
+                (14.0 + title_h + body_h + 30.0).clamp(66.0, 320.0)
             }
         }
     }
@@ -470,14 +483,14 @@ fn tts_label(e: TtsEngine) -> &'static str {
 
 /// Offline Piper voices worth offering (id, description).
 const PIPER_VOICES: [(&str, &str); 8] = [
-    ("en_GB-alan-medium", "Alan · British male (default)"),
-    ("en_GB-alan-low", "Alan Low · British male (ultra-fast, low CPU)"),
+    ("en_US-lessac-medium", "Lessac · US female (fast, reliable default)"),
     ("en_US-amy-low", "Amy Low · US female (ultra-fast, low CPU)"),
+    ("en_GB-alan-low", "Alan Low · British male (ultra-fast, low CPU)"),
+    ("en_GB-alan-medium", "Alan · British male"),
     ("en_GB-northern_english_male-medium", "Northern English male"),
     ("en_US-ryan-high", "Ryan · US male, high quality"),
     ("en_GB-jenny_dioco-medium", "Jenny · British female"),
     ("en_US-amy-medium", "Amy · US female"),
-    ("en_US-lessac-medium", "Lessac · US female (old default)"),
 ];
 
 pub const GEMINI_TTS_MODEL: &str = "gemini-2.5-flash-preview-tts";
@@ -1487,8 +1500,13 @@ impl GlideApp {
             }
         }
         if let Some((t, m)) = &self.done_at {
-            if t.elapsed() < Duration::from_millis(2600) {
-                return Some((1, crate::plan::clip(m, 60)));
+            if t.elapsed() < Duration::from_millis(2200) {
+                let rep = self.sh.reply.lock().unwrap();
+                let dup = rep.visible && rep.text.trim().eq_ignore_ascii_case(m.trim());
+                drop(rep);
+                if !dup {
+                    return Some((1, crate::plan::clip(m, 50)));
+                }
             }
         }
         if let Some((n, t)) = &self.notice {
@@ -2060,12 +2078,14 @@ impl GlideApp {
                 }
             }
             Card::Reply(rep) => {
-                let rad = 20.0_f32.min(r.height() / 2.0);
+                let rad = 18.0_f32.min(r.height() / 2.0);
                 if let Some([br, bg, bb]) = rep.bg {
-                    p.rect_filled(r.shrink(1.0), (rad - 1.0).max(0.0), Color32::from_rgba_unmultiplied(br, bg, bb, 68));
+                    p.rect_filled(r.shrink(1.0), (rad - 1.0).max(0.0), Color32::from_rgba_unmultiplied(br, bg, bb, 84));
                 }
                 if rep.pinned {
-                    p.rect_stroke(r, rad, egui::Stroke::new(1.4, pal().accent.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+                    p.rect_stroke(r, rad, egui::Stroke::new(1.3, pal().teal.gamma_multiply(0.8)), egui::StrokeKind::Inside);
+                } else if rep.title.eq_ignore_ascii_case("error") {
+                    p.rect_stroke(r, rad, egui::Stroke::new(1.2, RED.gamma_multiply(0.75)), egui::StrokeKind::Inside);
                 }
                 let mut smaller = false;
                 let mut bigger = false;
@@ -2074,53 +2094,30 @@ impl GlideApp {
                 let mut toggle_pin = false;
                 let mut do_close = false;
                 let speak_on = self.s.speak_replies;
-                let inner = r.shrink2(egui::vec2(16.0, 10.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                    ui.horizontal(|ui| {
-                        let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
-                        let dot_c = if rep.title.eq_ignore_ascii_case("error") { RED } else if rep.pinned { pal().teal } else { pal().accent };
-                        ui.painter().circle_filled(dot_r.center(), 3.5, dot_c);
-                        let hdr = if rep.title.is_empty() { "GLIDE".to_string() } else { rep.title.to_uppercase() };
-                        ui.label(RichText::new(hdr).size(11.0).strong().color(pal().muted));
-                        if rep.pinned {
-                            ui.label(RichText::new("· pinned").size(11.0).color(pal().teal));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if ui.add(egui::Button::new(RichText::new("×").size(13.0)).small()).on_hover_text("Dismiss reply (Esc)").clicked() {
-                                do_close = true;
-                            }
-                            let pin_lbl = if rep.pinned { "Pinned" } else { "Pin" };
-                            let pin_btn = egui::Button::new(RichText::new(pin_lbl).size(11.5).color(if rep.pinned { Color32::WHITE } else { pal().text }))
-                                .fill(if rep.pinned { pal().accent } else { pal().surface2 })
-                                .small();
-                            if ui.add(pin_btn).on_hover_text("Keep card pinned on screen").clicked() {
-                                toggle_pin = true;
-                            }
-                            let aud_lbl = if speak_on { "Audio: On" } else { "Muted" };
-                            let aud_btn = egui::Button::new(RichText::new(aud_lbl).size(11.5).color(if speak_on { pal().accent } else { pal().muted }))
-                                .fill(pal().surface2)
-                                .small();
-                            if ui.add(aud_btn).on_hover_text("Toggle spoken audio replies (optional)").clicked() {
-                                toggle_audio = true;
-                            }
-                            if ui.add(egui::Button::new(RichText::new("Copy").size(11.5)).small()).on_hover_text("Copy reply text").clicked() {
-                                do_copy = true;
-                            }
-                            if ui.add(egui::Button::new(RichText::new("A+").size(11.5)).small()).on_hover_text("Larger text").clicked() {
-                                bigger = true;
-                            }
-                            if ui.add(egui::Button::new(RichText::new("A-").size(11.5)).small()).on_hover_text("Smaller text").clicked() {
-                                smaller = true;
-                            }
+
+                let bar_h = 22.0;
+                let body_r = egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 16.0, r.top() + 11.0),
+                    egui::pos2(r.right() - 16.0, (r.bottom() - bar_h - 8.0).max(r.top() + 28.0)),
+                );
+                let bar_r = egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 12.0, r.bottom() - bar_h - 5.0),
+                    egui::pos2(r.right() - 12.0, r.bottom() - 5.0),
+                );
+
+                // 1. Clean typography-first reply body
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body_r).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                    if !rep.title.is_empty() {
+                        ui.horizontal(|ui| {
+                            let dot_c = if rep.title.eq_ignore_ascii_case("error") { RED } else if rep.pinned { pal().teal } else { pal().accent };
+                            let (dr, _) = ui.allocate_exact_size(egui::vec2(7.0, 13.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 3.0, dot_c);
+                            ui.label(RichText::new(rep.title.to_uppercase()).size(10.0).strong().color(ISL_MUTED));
                         });
-                    });
-                    ui.add_space(4.0);
-                    let sep = ui.available_rect_before_wrap();
-                    ui.painter().hline(sep.left()..=sep.right(), sep.top(), egui::Stroke::new(1.0, pal().border));
-                    ui.add_space(6.0);
+                        ui.add_space(2.0);
+                    }
                     egui::ScrollArea::vertical().id_salt("reply-card-scroll").auto_shrink([false, false]).show(ui, |ui| {
-                        let col = rep.color.map(|[cr, cg, cb]| Color32::from_rgb(cr, cg, cb)).unwrap_or(pal().text);
+                        let col = rep.color.map(|[cr, cg, cb]| Color32::from_rgb(cr, cg, cb)).unwrap_or(Color32::from_rgb(242, 246, 255));
                         let mut rt = RichText::new(&rep.text).size(rep.font_size).color(col);
                         if rep.bold {
                             rt = rt.strong();
@@ -2137,6 +2134,59 @@ impl GlideApp {
                         ui.add(egui::Label::new(rt).wrap().selectable(true));
                     });
                 });
+
+                // 2. Whisper-quiet borderless ghost pill bar at the bottom
+                let ghost = |ui: &mut egui::Ui, id: &str, rect: egui::Rect, label: &str, tip: &str, active: bool, active_col: Color32| -> bool {
+                    let resp = ui.interact(rect, egui::Id::new(id), egui::Sense::click());
+                    let bg = if active {
+                        active_col.gamma_multiply(0.22)
+                    } else if resp.hovered() {
+                        Color32::from_white_alpha(26)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, 9.0, bg);
+                    }
+                    let fg = if active {
+                        active_col
+                    } else if resp.hovered() {
+                        ISL_TEXT
+                    } else {
+                        ISL_MUTED
+                    };
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), fg);
+                    resp.on_hover_text(tip).clicked()
+                };
+
+                let mut x = bar_r.left();
+                let y = bar_r.top();
+                let h = bar_r.height();
+                if ghost(ui, "rep-sm", egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(26.0, h)), "A−", "Smaller text", false, pal().accent) {
+                    smaller = true;
+                }
+                x += 28.0;
+                if ghost(ui, "rep-bg", egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(26.0, h)), "A+", "Larger text", false, pal().accent) {
+                    bigger = true;
+                }
+                x += 30.0;
+                if ghost(ui, "rep-cp", egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(38.0, h)), "Copy", "Copy reply text", false, pal().accent) {
+                    do_copy = true;
+                }
+                x += 42.0;
+                let aud_lbl = if speak_on { "Audio" } else { "Muted" };
+                if ghost(ui, "rep-au", egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(46.0, h)), aud_lbl, "Toggle spoken audio replies (optional)", speak_on, pal().teal) {
+                    toggle_audio = true;
+                }
+                x += 50.0;
+                if ghost(ui, "rep-pn", egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(38.0, h)), if rep.pinned { "Pinned" } else { "Pin" }, "Keep pinned on screen", rep.pinned, pal().teal) {
+                    toggle_pin = true;
+                }
+                let close_r = egui::Rect::from_min_size(egui::pos2(bar_r.right() - 22.0, y), egui::vec2(22.0, h));
+                if ghost(ui, "rep-x", close_r, "×", "Dismiss reply (Esc)", false, RED) {
+                    do_close = true;
+                }
+
                 if !rep.pinned && !self.input_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     do_close = true;
                 }
@@ -3123,7 +3173,6 @@ impl GlideApp {
                 }
             });
         });
-        ui.checkbox(&mut self.s.two_stage_safety, "Two-stage safety: verify borderline or unlabelled sensitive clicks with the Decision model");
         ui.checkbox(&mut self.s.real_mouse, "Move my real mouse pointer to each click (you can watch it work)");
         ui.checkbox(&mut self.s.pause_on_user, "Pause while I click or type (moving the mouse never pauses it)");
         ui.checkbox(&mut self.s.autostart, "Start Glide when I sign in (it waits quietly at the top of the screen)");
@@ -3838,6 +3887,7 @@ impl eframe::App for GlideApp {
         let form = self.form();
         let card = if form != Form::Settings { self.card() } else { None };
         let card_h = card.as_ref().map(|c| c.height()).unwrap_or(0.0);
+        let card_w = card.as_ref().map(|c| c.width()).unwrap_or(HUD.x);
         // targets: the cloud's opacity, the main shape (size and how far down), the card and the step list
         let (cloud_t, main_t, main_y_t) = match form {
             Form::Cloud => (0.0, ISLAND, 0.0),
@@ -3853,24 +3903,25 @@ impl eframe::App for GlideApp {
         };
         let glass = GLASS.load(Ordering::Relaxed);
         let anim = |id: &str, v: f32, t: f32| if glass { ctx.animate_value_with_time(egui::Id::new(id), v, t) } else { v };
-        let acl = anim("a-cloud", cloud_t, 0.16);
-        let aw = anim("a-w", main_t.x, 0.22);
-        let ah = anim("a-h", main_t.y, 0.22);
-        let ay = anim("a-y", main_y_t, 0.22);
-        let ac = anim("a-card", if card.is_some() { 1.0 } else { 0.0 }, 0.2);
-        let ach = anim("a-card-h", if card_h > 0.0 { card_h } else { self.last_card_h }, 0.2);
+        let acl = anim("a-cloud", cloud_t, 0.10);
+        let aw = anim("a-w", main_t.x, 0.11);
+        let ah = anim("a-h", main_t.y, 0.11);
+        let ay = anim("a-y", main_y_t, 0.11);
+        let ac = anim("a-card", if card.is_some() { 1.0 } else { 0.0 }, 0.11);
+        let ach = anim("a-card-h", if card_h > 0.0 { card_h } else { self.last_card_h }, 0.11);
+        let acw = anim("a-card-w", card_w, 0.11);
         if card_h > 0.0 {
             self.last_card_h = card_h;
         }
-        let ap = anim("a-panel", panel_t, 0.22);
-        let size_of = |cl: f32, w: f32, h: f32, y: f32, c: f32, chh: f32, pn: f32| {
+        let ap = anim("a-panel", panel_t, 0.12);
+        let size_of = |cl: f32, w: f32, h: f32, y: f32, c: f32, cw: f32, chh: f32, pn: f32| {
             let mut sw = w.max(if cl > 0.01 { CLOUD.x } else { 0.0 });
             let mut shh = if cl > 0.01 { CLOUD.y } else { 0.0 };
             shh = shh.max(y + h);
             let mut below = y + h;
             if c > 0.01 {
                 below += GAP + chh * c;
-                sw = sw.max(HUD.x);
+                sw = sw.max(cw);
             }
             if pn > 0.5 {
                 below += GAP + pn;
@@ -3879,9 +3930,9 @@ impl eframe::App for GlideApp {
             egui::vec2(sw.max(CLOUD.x), shh.max(below).max(CLOUD.y * 0.5))
         };
         let menu_open = self.menu_seen + 3 >= ctx.cumulative_pass_nr() && self.menu_seen > 0;
-        let target = size_of(cloud_t, main_t.x, main_t.y, main_y_t, if card.is_some() { 1.0 } else { 0.0 }, card_h, panel_t);
+        let target = size_of(cloud_t, main_t.x, main_t.y, main_y_t, if card.is_some() { 1.0 } else { 0.0 }, card_w, card_h, panel_t);
         let target = if menu_open { target.max(egui::vec2(260.0, CLOUD.y + 200.0)) } else { target };
-        let now = size_of(acl, aw, ah, ay, ac, ach, ap);
+        let now = size_of(acl, aw, ah, ay, ac, acw, ach, ap);
         // the window grows at once and shrinks only after the shape has
         let want = egui::vec2(
             if now.x > target.x + 0.5 { self.applied.x.max(now.x) } else { target.x },
@@ -3914,11 +3965,22 @@ impl eframe::App for GlideApp {
                 let radius = if ah <= HUD.y + 1.0 { (ah / 2.0).min(if form == Form::Chip { ah / 2.0 } else { 24.0 }) } else { 22.0 };
                 paint_body(&p, body, radius);
             }
-            // ---- the card under the task bar
-            let card_r = egui::Rect::from_min_size(egui::pos2(cx - HUD.x / 2.0, top + main_t.y + GAP), egui::vec2(HUD.x, ach * ac));
+            // ---- the card under the task bar or island
+            let card_r = egui::Rect::from_min_size(egui::pos2(cx - acw / 2.0, top + main_t.y + GAP), egui::vec2(acw, ach * ac));
             if ac > 0.02 && ach > 1.0 {
-                let edge = if card_warn { Some(WARN) } else { None };
-                paint_glass(&p, card_r, 20.0_f32.min(card_r.height() / 2.0), edge);
+                if matches!(card, Some(Card::Reply(_))) {
+                    let rad = 18.0_f32.min(card_r.height() / 2.0);
+                    if glass {
+                        let sh = egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(120) };
+                        p.add(sh.as_shape(card_r, rad));
+                    }
+                    let fill = if glass { Color32::from_rgba_unmultiplied(11, 13, 21, 240) } else { Color32::from_rgb(11, 13, 21) };
+                    p.rect_filled(card_r, rad, fill);
+                    p.rect_stroke(card_r, rad, egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(140, 160, 255, 42)), egui::StrokeKind::Inside);
+                } else {
+                    let edge = if card_warn { Some(WARN) } else { None };
+                    paint_glass(&p, card_r, 20.0_f32.min(card_r.height() / 2.0), edge);
+                }
             }
             // ---- the step list
             let panel_top = top + main_t.y + GAP + if card.is_some() { card_h + GAP } else { 0.0 };

@@ -394,19 +394,58 @@ struct Piper {
     sample_rate: u32,
     child: Option<std::process::Child>,
     player: Player,
+    speaking: Arc<AtomicBool>,
+}
+
+/// Some newer HuggingFace Piper voice configs (e.g. en_GB-alan-medium) contain
+/// 2-codepoint diphthong entries in `phoneme_id_map` that cause Piper 2023.11.14
+/// to abort with SIGABRT ("Phonemes must be one codepoint"). Strip those invalid
+/// entries once in place so the voice loads cleanly.
+fn sanitize_piper_json(model: &std::path::Path) {
+    let jp = model.with_extension("onnx.json");
+    let Ok(raw) = std::fs::read_to_string(&jp) else { return };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
+    if let Some(map) = v.get_mut("phoneme_id_map").and_then(|m| m.as_object_mut()) {
+        let before = map.len();
+        map.retain(|k, _| k.chars().count() == 1);
+        if map.len() != before {
+            crate::log::info(&format!(
+                "sanitized {} multi-codepoint phoneme(s) in {}",
+                before - map.len(),
+                jp.display()
+            ));
+            if let Ok(clean) = serde_json::to_string_pretty(&v) {
+                let _ = std::fs::write(&jp, clean);
+            }
+        }
+    }
 }
 
 impl Piper {
     fn new(voice: &str, rate: f32, speaking: Arc<AtomicBool>) -> Result<Piper> {
         let exe = super::models::piper_exe();
-        let model = super::models::voice_model(voice);
-        if !exe.exists() || !model.exists() {
-            return Err(anyhow!("Piper or its voice isn't downloaded yet"));
+        let mut model = super::models::voice_model(voice);
+        if !exe.exists() {
+            return Err(anyhow!("Piper isn't downloaded yet"));
         }
+        if !model.exists() {
+            // Fall back to any installed voice on disk if the configured one is missing
+            for alt in ["en_US-lessac-medium", "en_US-amy-low", "en_GB-alan-low"] {
+                let p = super::models::voice_model(alt);
+                if p.exists() {
+                    model = p;
+                    break;
+                }
+            }
+        }
+        if !model.exists() {
+            return Err(anyhow!("Piper voice isn't downloaded yet"));
+        }
+        sanitize_piper_json(&model);
         let cfg = std::fs::read_to_string(model.with_extension("onnx.json")).unwrap_or_default();
         let sample_rate = serde_json::from_str::<serde_json::Value>(&cfg).ok().and_then(|v| v["audio"]["sample_rate"].as_u64()).unwrap_or(22050) as u32;
-        let player = Player::new(sample_rate, speaking)?;
-        Ok(Piper { exe, model, rate, sample_rate, child: None, player })
+        let player = Player::new(sample_rate, speaking.clone())?;
+        Ok(Piper { exe, model, rate, sample_rate, child: None, player, speaking })
     }
 
     fn ensure(&mut self) -> Result<()> {
@@ -415,6 +454,7 @@ impl Piper {
                 return Ok(());
             }
         }
+        sanitize_piper_json(&self.model);
         let dir = self.exe.parent().unwrap().to_path_buf();
         let mut cmd = std::process::Command::new(&self.exe);
         cmd.arg("--model").arg(&self.model).arg("--output-raw").arg("--length_scale").arg(format!("{:.2}", 1.0 / self.rate.max(0.3)));
@@ -431,13 +471,21 @@ impl Piper {
         let mut out = child.stdout.take().unwrap();
         let q = self.player.queue.clone();
         let armed = self.player.armed.clone();
+        let sp = self.speaking.clone();
         std::thread::spawn(move || {
             use std::io::Read;
             let mut buf = [0u8; 4096];
             let mut odd: Option<u8> = None;
             loop {
                 let n = match out.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        // Piper exited or crashed: NEVER leave `speaking` stuck true!
+                        armed.store(true, Ordering::SeqCst);
+                        if q.lock().unwrap().is_empty() {
+                            sp.store(false, Ordering::SeqCst);
+                        }
+                        break;
+                    }
                     Ok(n) => n,
                 };
                 // arm end-of-speech silence detector ONLY once real PCM bytes arrive
@@ -517,10 +565,25 @@ impl Player {
                 Ok(stream) => {
                     let mut s = Some(stream);
                     let _ = ok_tx.send(Ok(()));
+                    let mut silent_ticks = 0u32;
                     loop {
                         match keep_rx.recv_timeout(std::time::Duration::from_millis(250)) {
                             Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                // Hard watchdog: NEVER allow `speaking` to stay stuck true when queue is empty!
+                                // (Protects against Piper crashes, ALSA stalls, or empty TTS responses.)
+                                if speaking.load(Ordering::Relaxed) && q.lock().unwrap().is_empty() {
+                                    silent_ticks += 1;
+                                    let limit = if a.load(Ordering::Relaxed) { 3 } else { 14 }; // 0.75 s once armed, 3.5 s max startup wait
+                                    if silent_ticks >= limit {
+                                        crate::log::warn("tts watchdog: cleared stuck speaking state");
+                                        a.store(false, Ordering::SeqCst);
+                                        speaking.store(false, Ordering::SeqCst);
+                                        silent_ticks = 0;
+                                    }
+                                } else {
+                                    silent_ticks = 0;
+                                }
                                 // Recover transparently if ALSA reported a stream error/underrun
                                 if err_flag.swap(false, Ordering::SeqCst) {
                                     s.take();
@@ -529,6 +592,7 @@ impl Player {
                                         Ok(ns) => s = Some(ns),
                                         Err(e) => {
                                             crate::log::warn(&format!("speaker reopen failed: {e}"));
+                                            speaking.store(false, Ordering::SeqCst);
                                             break;
                                         }
                                     }

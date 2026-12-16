@@ -588,7 +588,95 @@ fn local_info(t: &str) -> Option<String> {
     None
 }
 
+/// URL-encode a search query cleanly without extra crates.
+fn url_encode_query(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() * 2);
+    for b in q.trim().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Instant 0 ms direct web searches ("open youtube and search lo-fi music",
+/// "search google for rust tutorials", "search the web for today's weather").
+pub fn parse_direct_search(utt: &str) -> Option<Local> {
+    let t = clean(utt);
+    let yt_prefixes = [
+        "open youtube and search for ",
+        "open youtube and search ",
+        "open youtube and look up ",
+        "open youtube and find ",
+        "open youtube and play ",
+        "search youtube for ",
+        "search on youtube for ",
+        "search youtube ",
+        "youtube search ",
+        "youtube ",
+    ];
+    for p in yt_prefixes {
+        if let Some(q) = t.strip_prefix(p) {
+            let q = q.trim();
+            if !q.is_empty() && q.len() <= 120 {
+                return Some(Local::OpenUrl {
+                    url: format!("https://www.youtube.com/results?search_query={}", url_encode_query(q)),
+                    browser: None,
+                });
+            }
+        }
+    }
+    let google_prefixes = [
+        "search the web for ",
+        "search web for ",
+        "search google for ",
+        "search on google for ",
+        "open google and search for ",
+        "open google and search ",
+        "google ",
+    ];
+    for p in google_prefixes {
+        if let Some(q) = t.strip_prefix(p) {
+            let q = q.trim();
+            if !q.is_empty() && q.len() <= 140 {
+                return Some(Local::OpenUrl {
+                    url: format!("https://www.google.com/search?q={}", url_encode_query(q)),
+                    browser: None,
+                });
+            }
+        }
+    }
+    for p in ["search github for ", "open github and search for ", "open github and search "] {
+        if let Some(q) = t.strip_prefix(p) {
+            let q = q.trim();
+            if !q.is_empty() {
+                return Some(Local::OpenUrl {
+                    url: format!("https://github.com/search?q={}", url_encode_query(q)),
+                    browser: None,
+                });
+            }
+        }
+    }
+    for p in ["search wikipedia for ", "wikipedia "] {
+        if let Some(q) = t.strip_prefix(p) {
+            let q = q.trim();
+            if !q.is_empty() {
+                return Some(Local::OpenUrl {
+                    url: format!("https://en.wikipedia.org/w/index.php?search={}", url_encode_query(q)),
+                    browser: None,
+                });
+            }
+        }
+    }
+    None
+}
+
 pub fn parse(utt: &str) -> Option<Local> {
+    if let Some(s) = parse_direct_search(utt) {
+        return Some(s);
+    }
     let t = clean(utt);
     if t.is_empty() {
         return None;
@@ -707,6 +795,8 @@ pub fn parse(utt: &str) -> Option<Local> {
         "undo" | "undo that" => return key("ctrl+z", "Undone"),
         "redo" => return key("ctrl+y", "Redone"),
         "select all" => return key("ctrl+a", "Selected all"),
+        "press enter" | "hit enter" => return key("enter", "Enter"),
+        "press escape" | "hit escape" | "press esc" => return key("escape", "Escape"),
         "save" | "save it" | "save this" | "save the file" => return key("ctrl+s", "Saving"),
         "find" | "find on page" => return key("ctrl+f", "Find"),
         "zoom in" => return key("ctrl+plus", "Zooming in"),
@@ -738,7 +828,7 @@ pub fn parse(utt: &str) -> Option<Local> {
         }
     }
 
-    // direct local click via accessibility tree ("click Compose", "double click report", "right click logo")
+    // direct click via a11y or fast Decision API ("click Compose", "hit subscribe", "tap Play", "select dark mode")
     for (p, btn, n) in [
         ("double click ", "left", 2),
         ("double-click ", "left", 2),
@@ -746,7 +836,10 @@ pub fn parse(utt: &str) -> Option<Local> {
         ("right-click ", "right", 1),
         ("click on ", "left", 1),
         ("click ", "left", 1),
+        ("tap on ", "left", 1),
         ("tap ", "left", 1),
+        ("hit ", "left", 1),
+        ("select ", "left", 1),
     ] {
         if let Some(rest) = t.strip_prefix(p) {
             let target = rest.trim_start_matches("the ").trim();
@@ -1102,6 +1195,13 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert_eq!(parse("rewrite that in bullet points and make it cyan"), None);
+        assert_eq!(
+            parse_direct_search("Open YouTube and search lo-fi music"),
+            Some(Local::OpenUrl {
+                url: "https://www.youtube.com/results?search_query=lo-fi+music".into(),
+                browser: None,
+            })
+        );
     }
 
     #[test]

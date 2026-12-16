@@ -339,7 +339,7 @@ impl Default for Settings {
             use_router: true,
             decision_grounding: true,
             hotkey: "ctrl+space".into(),
-            action_speed: ActionSpeed::Turbo,
+            action_speed: ActionSpeed::Fastest,
             custom_instructions: String::new(),
             use_accessibility: true,
             screenshot_max_width: 1280,
@@ -369,7 +369,7 @@ impl Default for Settings {
             earcons: true,
             stt_model_dir: String::new(),
             tts_engine: TtsEngine::System,
-            piper_voice: "en_GB-alan-medium".into(),
+            piper_voice: "en_US-lessac-medium".into(),
             speak_replies: true,
             tts_rate: 1.1,
             cloud_voice_provider: "openai".into(),
@@ -403,7 +403,7 @@ impl Default for Settings {
 pub const DEFAULT_VOICE_STYLE: &str = "A calm, quick, confident AI assistant with a dry wit. Crisp diction, brisk pace, warm but never chatty.";
 
 /// Bumped when a release changes defaults that existing settings files should pick up.
-pub const SETTINGS_VERSION: u32 = 5;
+pub const SETTINGS_VERSION: u32 = 6;
 
 pub fn config_dir() -> PathBuf {
     if let Ok(p) = std::env::var("GLIDE_HOME") {
@@ -502,7 +502,7 @@ impl Settings {
                 s.whisper_model = "ggml-tiny.en-q5_1.bin".into();
             }
         }
-        if s.settings_version < SETTINGS_VERSION {
+        if s.settings_version < 5 {
             // Glide 0.7.0: Skydive engine + Gemini Live trial defaults.
             if s.live_provider.is_empty() {
                 s.live_provider = "gemini".into();
@@ -518,13 +518,18 @@ impl Settings {
             }
             s.two_stage_safety = true;
             s.live_screen_share = true;
-            // Ensure Gemini provider lists gemini-4-live for quick picking
             if let Some(gp) = s.providers.iter_mut().find(|p| p.id == "gemini") {
                 for m in ["gemini-4-live", "gemini-3.8-live"] {
                     if !gp.models.iter().any(|x| x == m) {
                         gp.models.push(m.into());
                     }
                 }
+            }
+        }
+        if s.settings_version < SETTINGS_VERSION {
+            // Glide 0.7.1: switch to Fastest (300+ cpm) by default.
+            if matches!(s.action_speed, ActionSpeed::Turbo | ActionSpeed::Fast) {
+                s.action_speed = ActionSpeed::Fastest;
             }
             s.settings_version = SETTINGS_VERSION;
             let _ = s.save();
