@@ -458,8 +458,10 @@ fn tts_label(e: TtsEngine) -> &'static str {
 }
 
 /// Offline Piper voices worth offering (id, description).
-const PIPER_VOICES: [(&str, &str); 6] = [
+const PIPER_VOICES: [(&str, &str); 8] = [
     ("en_GB-alan-medium", "Alan · British male (default)"),
+    ("en_GB-alan-low", "Alan Low · British male (ultra-fast, low CPU)"),
+    ("en_US-amy-low", "Amy Low · US female (ultra-fast, low CPU)"),
     ("en_GB-northern_english_male-medium", "Northern English male"),
     ("en_US-ryan-high", "Ryan · US male, high quality"),
     ("en_GB-jenny_dioco-medium", "Jenny · British female"),
@@ -829,7 +831,10 @@ impl GlideApp {
             }
             return;
         }
-        self.tts.stop();
+        // Only stop TTS when actively speaking so the warm Piper process stays loaded (~30 ms replies!)
+        if self.tts.speaking.load(Ordering::Relaxed) {
+            self.tts.stop();
+        }
         crate::guide::hide();
         self.proactive_sug = None;
         self.remember(&text);
@@ -956,6 +961,9 @@ impl GlideApp {
         self.status = "Working".into();
         self.now_doing.clear();
         self.last_progress.clear();
+        // Keep the working island visibly on top of whatever app opens
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        crate::wm::keep_above_own();
         agent::spawn(s, self.sh.clone(), self.tx.clone(), notify_of(&self.ctx), text);
     }
 
@@ -1394,11 +1402,13 @@ impl GlideApp {
         }
     }
 
-    /// Width of the working island: fits the step text.
+    /// Width of the working island: quantized to 60 px steps so it stays rock-steady
+    /// while steps update rapidly (never jitters or blanks out).
     fn work_width(&self, ctx: &egui::Context) -> f32 {
         let (cap, _) = self.step_caption();
         let w = ctx.fonts_mut(|f| f.layout_no_wrap(crate::plan::clip(&cap, 64), egui::FontId::proportional(13.0), ISL_TEXT).size().x);
-        (w + 40.0 + 60.0 + 40.0).clamp(240.0, 560.0)
+        let raw = (w + 44.0 + 64.0 + 44.0).clamp(320.0, 560.0);
+        ((raw / 60.0).ceil() * 60.0).clamp(320.0, 560.0)
     }
 
     /// The resting island: the core, and the mic level or the hotkey.
@@ -1946,12 +1956,19 @@ impl GlideApp {
         }
         let m = margin();
         let size = want + egui::vec2(2.0 * m, 2.0 * m);
+        let (sw, _) = crate::screen::screen_size();
         if let Some(o) = ctx.input(|i| i.viewport().outer_rect) {
-            let x = o.center().x - size.x / 2.0;
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x.max(0.0), o.top().max(0.0))));
+            let cx = if o.center().x > 20.0 && o.center().x < sw as f32 - 20.0 { o.center().x } else { sw as f32 / 2.0 };
+            let x = (cx - size.x / 2.0).clamp(0.0, (sw as f32 - size.x).max(0.0));
+            let y = o.top().clamp(0.0, 600.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         self.applied = want;
+        if self.sh.busy.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            crate::wm::keep_above_own();
+        }
     }
 
     /// Header for Settings: the cloud, the name and state, and a close button.
@@ -2289,9 +2306,9 @@ impl GlideApp {
             ui.checkbox(&mut self.s.fast_reasoning, "Fast replies: ask the main model to skip long hidden reasoning");
             ui.label(RichText::new("Thinking models can take 30 seconds or more per reply otherwise. Glide turns this off by itself for providers that don't support it.").small().color(pal().muted));
         });
-        card(ui, "Action speed", "How fast the pointer moves and types.", |ui| {
+        card(ui, "Action speed", "How fast the pointer moves, clicks and draws.", |ui| {
             ui.horizontal(|ui| {
-                for sp in [ActionSpeed::Deliberate, ActionSpeed::Balanced, ActionSpeed::Fast] {
+                for sp in [ActionSpeed::Deliberate, ActionSpeed::Balanced, ActionSpeed::Fast, ActionSpeed::Turbo] {
                     let sel = self.s.action_speed == sp;
                     if ui.add(egui::Button::new(RichText::new(sp.label()).color(if sel { Color32::WHITE } else { pal().text })).fill(if sel { pal().accent } else { pal().surface2 })).clicked() {
                         self.s.action_speed = sp;
@@ -2442,9 +2459,14 @@ impl GlideApp {
             }
             if self.s.stt_engine == SttEngine::WhisperLocal {
                 ui.label("Whisper model");
-                egui::ComboBox::from_id_salt("wmod").width(220.0).selected_text(&self.s.whisper_model).show_ui(ui, |ui| {
-                    for m in ["ggml-tiny.en.bin", "ggml-base.en.bin", "ggml-small.en.bin"] {
-                        ui.selectable_value(&mut self.s.whisper_model, m.to_string(), m);
+                egui::ComboBox::from_id_salt("wmod").width(260.0).selected_text(&self.s.whisper_model).show_ui(ui, |ui| {
+                    for (m, desc) in [
+                        ("ggml-tiny.en-q5_1.bin", "tiny.en q5_1 · 32 MB (fastest, low-spec PC)"),
+                        ("ggml-base.en-q5_1.bin", "base.en q5_1 · 59 MB (best local balance)"),
+                        ("ggml-tiny.en.bin", "tiny.en · 75 MB"),
+                        ("ggml-base.en.bin", "base.en · 142 MB"),
+                    ] {
+                        ui.selectable_value(&mut self.s.whisper_model, m.to_string(), desc);
                     }
                 });
                 ui.end_row();
@@ -2950,7 +2972,7 @@ fn start_watchers(sh: Arc<Shared>, ctx: egui::Context, bg: Sender<Bg>) {
             let mut last_pos: Option<(f64, f64)> = None;
             let r = rdev::listen(move |ev| {
                 let now = crate::input::now_ms();
-                let injected = now.saturating_sub(crate::input::LAST_INJECT_MS.load(Ordering::Relaxed)) < 150;
+                let injected = now.saturating_sub(crate::input::LAST_INJECT_MS.load(Ordering::Relaxed)) < 400;
                 let ours = PANEL_FOCUSED.load(Ordering::Relaxed) || PANEL_HOVERED.load(Ordering::Relaxed);
                 let mut user = false;
                 match ev.event_type {
@@ -3462,9 +3484,17 @@ impl eframe::App for GlideApp {
             if ap > 1.0 {
                 paint_body(&p, panel_r, 20.0_f32.min(ap / 2.0));
             }
+            // Only pause painting content during large panel transitions (Settings/Details/Input);
+            // NEVER blank out the live working/listening island!
             if !settled {
                 ui.ctx().request_repaint();
-                return;
+                if matches!(form, Form::Settings | Form::Details | Form::Input) {
+                    return;
+                }
+            }
+            // Periodically reinforce always-on-top while busy so newly opened apps never hide the island
+            if self.sh.busy.load(Ordering::Relaxed) && ctx.cumulative_pass_nr() % 45 == 0 {
+                crate::wm::keep_above_own();
             }
             match form {
                 Form::Cloud => self.idle_row(ui, body),

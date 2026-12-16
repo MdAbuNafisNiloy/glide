@@ -71,6 +71,9 @@ pub struct Action {
     /// spoken alert message for watch
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub say: Option<String>,
+    /// polyline points [[x1,y1],[x2,y2],...] for fast continuous drawing strokes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<[f64; 2]>>,
 }
 
 impl Action {
@@ -97,6 +100,7 @@ impl Action {
             "type" => format!("type \"{}\"{}", clip(self.text.as_deref().unwrap_or(""), 40), if self.enter == Some(true) { " + Enter" } else { "" }),
             "key" => format!("press {}", self.keys.as_deref().unwrap_or("")),
             "scroll" => format!("scroll {}", self.dy.unwrap_or(0)),
+            "stroke" => format!("draw stroke ({} pts)", self.points.as_ref().map(|v| v.len()).unwrap_or(0)),
             "open" => format!(
                 "open {}{}",
                 self.app.as_deref().or(self.url.as_deref()).or(self.path.as_deref()).unwrap_or(""),

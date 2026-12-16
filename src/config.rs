@@ -93,6 +93,7 @@ pub enum ActionSpeed {
     Deliberate,
     Balanced,
     Fast,
+    Turbo,
 }
 
 impl ActionSpeed {
@@ -101,15 +102,16 @@ impl ActionSpeed {
             ActionSpeed::Deliberate => "Deliberate",
             ActionSpeed::Balanced => "Balanced",
             ActionSpeed::Fast => "Fast",
+            ActionSpeed::Turbo => "Turbo (200+ steps/min)",
         }
     }
     /// (mouse glide ms, ms per typed char, settle ms after an action).
-    /// The pointer always moves visibly, even on Fast, so you can follow it.
     pub fn timings(self) -> (u64, u64, u64) {
         match self {
             ActionSpeed::Deliberate => (360, 20, 420),
-            ActionSpeed::Balanced => (150, 3, 160),
-            ActionSpeed::Fast => (80, 0, 60),
+            ActionSpeed::Balanced => (130, 2, 120),
+            ActionSpeed::Fast => (45, 0, 20),
+            ActionSpeed::Turbo => (10, 0, 0),
         }
     }
 }
@@ -319,14 +321,14 @@ impl Default for Settings {
             use_router: true,
             decision_grounding: true,
             hotkey: "ctrl+space".into(),
-            action_speed: ActionSpeed::Fast,
+            action_speed: ActionSpeed::Turbo,
             custom_instructions: String::new(),
             use_accessibility: true,
             screenshot_max_width: 1280,
             jpeg_quality: 60,
             screenshot_only_when_needed: true,
-            max_steps: 40,
-            max_tokens: 600,
+            max_steps: 120,
+            max_tokens: 1800,
             daily_budget_usd: 1.0,
             confirm_risky: true,
             confirm_level: ConfirmLevel::Careful,
@@ -343,7 +345,7 @@ impl Default for Settings {
             voice_mode: VoiceMode::AlwaysOn,
             ptt_key: "f9".into(),
             follow_up_secs: 12,
-            whisper_model: "ggml-base.en.bin".into(),
+            whisper_model: "ggml-tiny.en-q5_1.bin".into(),
             cloud_stt_provider: "groq".into(),
             cloud_stt_model: "whisper-large-v3-turbo".into(),
             earcons: true,
@@ -376,7 +378,7 @@ impl Default for Settings {
 pub const DEFAULT_VOICE_STYLE: &str = "A calm, quick, confident AI assistant with a dry wit. Crisp diction, brisk pace, warm but never chatty.";
 
 /// Bumped when a release changes defaults that existing settings files should pick up.
-pub const SETTINGS_VERSION: u32 = 3;
+pub const SETTINGS_VERSION: u32 = 4;
 
 pub fn config_dir() -> PathBuf {
     if let Ok(p) = std::env::var("GLIDE_HOME") {
@@ -448,7 +450,7 @@ impl Settings {
             s.fast_reasoning = true;
             s.pause_on_user = true;
         }
-        if s.settings_version < SETTINGS_VERSION {
+        if s.settings_version < 3 {
             // Glide 0.6: enable Jarvis engine defaults on upgrade.
             s.som_tags = true;
             s.diff_crop = true;
@@ -458,6 +460,21 @@ impl Settings {
             s.earcons = true;
             if s.follow_up_secs == 0 {
                 s.follow_up_secs = 12;
+            }
+        }
+        if s.settings_version < SETTINGS_VERSION {
+            // Glide 0.6.1: Turbo burst speed + higher max_tokens so reasoning models never truncate empty.
+            if s.max_tokens < 1600 {
+                s.max_tokens = 1800;
+            }
+            if s.max_steps < 100 {
+                s.max_steps = 120;
+            }
+            if s.action_speed == ActionSpeed::Fast {
+                s.action_speed = ActionSpeed::Turbo;
+            }
+            if s.whisper_model == "ggml-base.en.bin" {
+                s.whisper_model = "ggml-tiny.en-q5_1.bin".into();
             }
             s.settings_version = SETTINGS_VERSION;
             let _ = s.save();

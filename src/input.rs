@@ -38,15 +38,30 @@ impl Input {
         let (glide_ms, _, _) = self.speed.timings();
         AGENT_X.store(x, Ordering::Relaxed);
         AGENT_Y.store(y, Ordering::Relaxed);
+        if self.speed == ActionSpeed::Turbo {
+            let (sx, sy) = self.location();
+            let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
+            if dist > 40.0 {
+                // 2 snappy micro-steps (~8 ms total): still visible to the eye, >1,000 hops/min!
+                for i in 1..=2 {
+                    let t = i as f64 / 3.0;
+                    mark();
+                    self.e.move_mouse((sx as f64 + (x - sx) as f64 * t).round() as i32, (sy as f64 + (y - sy) as f64 * t).round() as i32, Coordinate::Abs)?;
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            }
+            mark();
+            self.e.move_mouse(x, y, Coordinate::Abs)?;
+            return Ok(());
+        }
         let (sx, sy) = self.location();
         let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
         if glide_ms > 0 && dist > 4.0 {
-            // short hops are quicker than long ones; ease out so it lands softly
             let ms = (glide_ms as f64 * (0.45 + (dist / 1400.0).min(0.55))).round() as u64;
             let steps = (ms / 7).max(3);
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
-                let t = 1.0 - (1.0 - t).powi(3); // ease out
+                let t = 1.0 - (1.0 - t).powi(3);
                 let nx = sx as f64 + (x - sx) as f64 * t;
                 let ny = sy as f64 + (y - sy) as f64 * t;
                 mark();
@@ -60,10 +75,11 @@ impl Input {
     }
 
     /// Move the real pointer to (x, y) so you can see where Glide acts, then click.
-    /// The pointer stays there, like a person's would.
     pub fn click(&mut self, x: i32, y: i32, button: &str, n: u32) -> Result<()> {
         self.move_to(x, y)?;
-        std::thread::sleep(Duration::from_millis(12));
+        if self.speed != ActionSpeed::Turbo {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         self.click_here(button, n)
     }
 
@@ -73,9 +89,10 @@ impl Input {
             "middle" => Button::Middle,
             _ => Button::Left,
         };
+        let gap = if self.speed == ActionSpeed::Turbo { 25 } else { 55 };
         for i in 0..n.clamp(1, 3) {
             if i > 0 {
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(gap));
             }
             mark();
             self.e.button(b, Direction::Click)?;
@@ -85,20 +102,42 @@ impl Input {
     }
 
     pub fn drag(&mut self, x: i32, y: i32, x2: i32, y2: i32) -> Result<()> {
-        self.move_to(x, y)?;
+        self.stroke(&[(x, y), (x2, y2)])
+    }
+
+    /// Fast continuous multi-point mouse stroke (draws smooth lines/shapes in one burst).
+    pub fn stroke(&mut self, pts: &[(i32, i32)]) -> Result<()> {
+        if pts.len() < 2 {
+            return Ok(());
+        }
+        let (x0, y0) = pts[0];
+        self.move_to(x0, y0)?;
         mark();
         self.e.button(Button::Left, Direction::Press)?;
-        std::thread::sleep(Duration::from_millis(80));
-        let saved = self.speed;
-        if self.speed == ActionSpeed::Fast {
-            self.speed = ActionSpeed::Balanced; // apps need to see motion for a drag
+        let hold_ms = if self.speed == ActionSpeed::Turbo { 10 } else { 35 };
+        std::thread::sleep(Duration::from_millis(hold_ms));
+        let step_px = if self.speed == ActionSpeed::Turbo { 18.0 } else { 12.0 };
+        let step_ms = if self.speed == ActionSpeed::Turbo { 3 } else { 6 };
+        let mut cur = (x0, y0);
+        for &(tx, ty) in &pts[1..] {
+            let dist = (((tx - cur.0) as f64).powi(2) + ((ty - cur.1) as f64).powi(2)).sqrt();
+            let segs = ((dist / step_px).ceil() as u32).clamp(1, 18);
+            for i in 1..=segs {
+                let t = i as f64 / segs as f64;
+                let nx = (cur.0 as f64 + (tx - cur.0) as f64 * t).round() as i32;
+                let ny = (cur.1 as f64 + (ty - cur.1) as f64 * t).round() as i32;
+                AGENT_X.store(nx, Ordering::Relaxed);
+                AGENT_Y.store(ny, Ordering::Relaxed);
+                mark();
+                self.e.move_mouse(nx, ny, Coordinate::Abs)?;
+                std::thread::sleep(Duration::from_millis(step_ms));
+            }
+            cur = (tx, ty);
         }
-        let r = self.move_to(x2, y2);
-        self.speed = saved;
-        r?;
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(hold_ms));
         mark();
         self.e.button(Button::Left, Direction::Release)?;
+        mark();
         Ok(())
     }
 

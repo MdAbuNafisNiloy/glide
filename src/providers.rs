@@ -183,10 +183,23 @@ fn data_url(img: &ImageData) -> String {
     format!("data:image/jpeg;base64,{}", img.jpeg_b64)
 }
 
-/// Providers that rejected `reasoning_effort` or `thinkingConfig` this session.
-static NO_REASONING_OPT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Per-provider adaptive reasoning level for OpenAI-compatible APIs:
+/// 0 = try "none" (fastest, zero thinking), 1 = try "low", 2 = omit reasoning_effort.
+static REASONING_LEVEL: std::sync::Mutex<Option<std::collections::HashMap<String, u8>>> = std::sync::Mutex::new(None);
+/// Providers that rejected Gemini `thinkingConfig` this session.
+static NO_GEMINI_THINK: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 /// Providers that rejected `response_format: json_object` this session.
 static NO_JSON_MODE: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn reasoning_level(prov_id: &str) -> u8 {
+    let g = REASONING_LEVEL.lock().unwrap();
+    g.as_ref().and_then(|m| m.get(prov_id).copied()).unwrap_or(0)
+}
+
+fn set_reasoning_level(prov_id: &str, lv: u8) {
+    let mut g = REASONING_LEVEL.lock().unwrap();
+    g.get_or_insert_with(std::collections::HashMap::new).insert(prov_id.to_string(), lv);
+}
 
 fn supports_json_mode(prov_id: &str) -> bool {
     matches!(
@@ -211,45 +224,70 @@ pub fn chat(
     }
     let stream = s.stream;
     let t0 = std::time::Instant::now();
-    // ask for short hidden reasoning unless this provider said it doesn't take the option
-    let fast = s.fast_reasoning && !NO_REASONING_OPT.lock().unwrap().contains(&prov.id);
     let want_json = json_mode && supports_json_mode(&prov.id) && !NO_JSON_MODE.lock().unwrap().contains(&prov.id);
     let mut res = match prov.wire {
-        Wire::OpenAi => match openai_chat(&prov, &mref.model, msgs, max_tokens, want_json, stream, fast, cancel, on_delta) {
-            Err(e) if (fast || want_json) && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
-                let m = e.to_string().to_lowercase();
-                let mut next_fast = fast;
-                let mut next_json = want_json;
-                if fast && (m.contains("reasoning") || !want_json) {
-                    crate::log::info(&format!("{} doesn't take reasoning_effort; retrying without it", prov.name));
-                    NO_REASONING_OPT.lock().unwrap().insert(prov.id.clone());
-                    next_fast = false;
+        Wire::OpenAi => {
+            let mut lv = if s.fast_reasoning { reasoning_level(&prov.id) } else { 2 };
+            let mut jmode = want_json;
+            let mut tries = 0u8;
+            let mut out = loop {
+                tries += 1;
+                let effort = match lv {
+                    0 => Some("none"),
+                    1 => Some("low"),
+                    _ => None,
+                };
+                match openai_chat(&prov, &mref.model, msgs, max_tokens, jmode, stream, effort, cancel, on_delta) {
+                    Ok(r) => break Ok(r),
+                    Err(e) if tries < 4 && (lv < 2 || jmode) && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
+                        let m = e.to_string().to_lowercase();
+                        if jmode && (m.contains("response_format") || m.contains("json")) {
+                            crate::log::info(&format!("{} doesn't take json_object; retrying without it", prov.name));
+                            NO_JSON_MODE.lock().unwrap().insert(prov.id.clone());
+                            jmode = false;
+                        } else if lv < 2 {
+                            lv += 1;
+                            set_reasoning_level(&prov.id, lv);
+                            crate::log::info(&format!("{} stepped reasoning_effort -> {}", prov.name, if lv == 1 { "low" } else { "omitted" }));
+                        } else if jmode {
+                            NO_JSON_MODE.lock().unwrap().insert(prov.id.clone());
+                            jmode = false;
+                        } else {
+                            break Err(e);
+                        }
+                    }
+                    Err(e) => break Err(e),
                 }
-                if want_json && (m.contains("response_format") || m.contains("json") || !next_fast) {
-                    crate::log::info(&format!("{} doesn't take json_object; retrying without it", prov.name));
-                    NO_JSON_MODE.lock().unwrap().insert(prov.id.clone());
-                    next_json = false;
+            }?;
+            // If a reasoning model burned all `max_tokens` inside hidden reasoning and returned empty content,
+            // retry once with a higher token cap so we don't fail with "empty reply"!
+            if out.text.trim().is_empty() && out.usage.output >= max_tokens.saturating_sub(24) as u64 && !cancel.load(Ordering::Relaxed) {
+                let bigger = (max_tokens * 2).clamp(2400, 4096);
+                crate::log::warn(&format!("{}:{} hit max_tokens={} with empty content; retrying with {}", prov.id, mref.model, max_tokens, bigger));
+                let effort = match reasoning_level(&prov.id) {
+                    0 => Some("none"),
+                    1 => Some("low"),
+                    _ => None,
+                };
+                if let Ok(r2) = openai_chat(&prov, &mref.model, msgs, bigger, jmode, stream, effort, cancel, on_delta) {
+                    out = r2;
                 }
-                if next_fast == fast && next_json == want_json {
-                    NO_REASONING_OPT.lock().unwrap().insert(prov.id.clone());
-                    NO_JSON_MODE.lock().unwrap().insert(prov.id.clone());
-                    next_fast = false;
-                    next_json = false;
-                }
-                openai_chat(&prov, &mref.model, msgs, max_tokens, next_json, stream, next_fast, cancel, on_delta)
             }
-            r => r,
-        },
-        Wire::Anthropic => anthropic_chat(&prov, &mref.model, msgs, max_tokens, stream, cancel, on_delta),
-        Wire::Gemini => match gemini_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, fast, cancel, on_delta) {
-            Err(e) if fast && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
-                crate::log::info(&format!("{} doesn't take thinkingConfig; retrying without it", prov.name));
-                NO_REASONING_OPT.lock().unwrap().insert(prov.id.clone());
-                gemini_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, false, cancel, on_delta)
+            out
+        }
+        Wire::Anthropic => anthropic_chat(&prov, &mref.model, msgs, max_tokens, stream, cancel, on_delta)?,
+        Wire::Gemini => {
+            let fast = s.fast_reasoning && !NO_GEMINI_THINK.lock().unwrap().contains(&prov.id);
+            match gemini_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, fast, cancel, on_delta) {
+                Err(e) if fast && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
+                    crate::log::info(&format!("{} doesn't take thinkingConfig; retrying without it", prov.name));
+                    NO_GEMINI_THINK.lock().unwrap().insert(prov.id.clone());
+                    gemini_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, false, cancel, on_delta)?
+                }
+                r => r?,
             }
-            r => r,
-        },
-    }?;
+        }
+    };
     res.usage.calls = 1;
     res.usage.cost = crate::usage::cost_of(s, &mref.model, res.usage.input, res.usage.output, res.usage.cached);
     crate::log::info(&format!(
@@ -306,7 +344,7 @@ fn openai_chat(
     max_tokens: u32,
     json_mode: bool,
     stream: bool,
-    fast: bool,
+    reasoning_effort: Option<&str>,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ChatResult> {
@@ -334,9 +372,8 @@ fn openai_chat(
     } else {
         body["max_tokens"] = json!(max_tokens);
     }
-    if fast {
-        // reasoning models otherwise think for many seconds before the first action
-        body["reasoning_effort"] = json!("low");
+    if let Some(eff) = reasoning_effort {
+        body["reasoning_effort"] = json!(eff);
     }
     if prov.id == "openai" {
         body["prompt_cache_key"] = json!("glide-v6");
@@ -536,7 +573,7 @@ fn gemini_chat(
     })?;
     let mut usage = Usage::default();
     let mut text = String::new();
-    let mut handle = |v: &Value, text: &mut String, usage: &mut Usage, on_delta: &mut dyn FnMut(&str)| {
+    let handle = |v: &Value, text: &mut String, usage: &mut Usage, on_delta: &mut dyn FnMut(&str)| {
         for part in v["candidates"][0]["content"]["parts"].as_array().cloned().unwrap_or_default() {
             if part["thought"].as_bool() == Some(true) {
                 continue;

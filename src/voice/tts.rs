@@ -12,6 +12,36 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
+/// Shared chime buffer mixed into the active TTS Player (so earcons never open a
+/// competing 2nd ALSA/cpal playback stream).
+static CHIME_Q: Mutex<Option<Arc<Mutex<VecDeque<i16>>>>> = Mutex::new(None);
+static CHIME_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(22_050);
+
+/// Push a short 24 kHz earcon into the active shared output stream (resampled to player rate).
+pub fn play_chime(samples: Vec<i16>, src_rate: u32) {
+    let q = CHIME_Q.lock().unwrap().clone();
+    let Some(q) = q else { return };
+    let dst_rate = CHIME_RATE.load(Ordering::Relaxed).max(8000);
+    let mut qq = q.lock().unwrap();
+    if qq.len() > dst_rate as usize {
+        return; // don't pile up
+    }
+    if src_rate == dst_rate {
+        qq.extend(samples);
+    } else {
+        let step = src_rate as f64 / dst_rate as f64;
+        let mut pos = 0.0f64;
+        while (pos as usize) + 1 < samples.len() {
+            let i = pos as usize;
+            let f = (pos - i as f64) as f32;
+            let a = samples[i] as f32;
+            let b = samples[i + 1] as f32;
+            qq.push_back((a + (b - a) * f) as i16);
+            pos += step;
+        }
+    }
+}
+
 enum Cmd {
     Say(String),
     Stop,
@@ -400,6 +430,7 @@ impl Piper {
         let mut child = cmd.spawn()?;
         let mut out = child.stdout.take().unwrap();
         let q = self.player.queue.clone();
+        let armed = self.player.armed.clone();
         std::thread::spawn(move || {
             use std::io::Read;
             let mut buf = [0u8; 4096];
@@ -409,6 +440,9 @@ impl Piper {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
+                // arm end-of-speech silence detector ONLY once real PCM bytes arrive
+                // so Piper's cold-start load time never prematurely clears `speaking`
+                armed.store(true, Ordering::SeqCst);
                 let mut q = q.lock().unwrap();
                 let mut i = 0;
                 if let Some(b) = odd.take() {
@@ -439,20 +473,27 @@ impl Engine for Piper {
         let stdin = c.stdin.as_mut().ok_or_else(|| anyhow!("piper stdin closed"))?;
         writeln!(stdin, "{line}")?;
         stdin.flush()?;
-        self.player.armed.store(true, Ordering::SeqCst);
         Ok(())
     }
     fn stop(&mut self) {
-        // kill to drop whatever it is still generating; it restarts on the next say()
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+        // Only clear queued audio if currently speaking; keep the warm Piper process
+        // alive when idle so the next reply starts in ~30 ms instead of cold-reloading!
+        let mut q = self.player.queue.lock().unwrap();
+        let had_audio = !q.is_empty();
+        q.clear();
+        drop(q);
+        if had_audio {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
-        self.player.queue.lock().unwrap().clear();
     }
 }
 
 /// Plays a queue of mono i16 samples at `rate` on the default output device.
+/// Automatically recovers if Linux ALSA hits a buffer underrun, and mixes in
+/// earcon chimes on the exact same stream.
 struct Player {
     queue: Arc<Mutex<VecDeque<i16>>>,
     armed: Arc<AtomicBool>,
@@ -462,16 +503,38 @@ struct Player {
 impl Player {
     fn new(rate: u32, speaking: Arc<AtomicBool>) -> Result<Player> {
         let queue = Arc::new(Mutex::new(VecDeque::<i16>::new()));
+        let chimes = Arc::new(Mutex::new(VecDeque::<i16>::new()));
+        *CHIME_Q.lock().unwrap() = Some(chimes.clone());
+        CHIME_RATE.store(rate, Ordering::Relaxed);
         let armed = Arc::new(AtomicBool::new(false));
         let (keep_tx, keep_rx) = channel::<()>();
         let (ok_tx, ok_rx) = channel::<Result<()>>();
         let q = queue.clone();
         let a = armed.clone();
         std::thread::spawn(move || {
-            match open_out(rate, q, a, speaking) {
-                Ok(s) => {
+            let err_flag = Arc::new(AtomicBool::new(false));
+            match open_out(rate, q.clone(), chimes.clone(), a.clone(), speaking.clone(), err_flag.clone()) {
+                Ok(mut s) => {
                     let _ = ok_tx.send(Ok(()));
-                    let _ = keep_rx.recv(); // returns when Player is dropped
+                    loop {
+                        match keep_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                // Recover transparently if ALSA reported a stream error/underrun
+                                if err_flag.swap(false, Ordering::SeqCst) {
+                                    drop(s);
+                                    std::thread::sleep(std::time::Duration::from_millis(40));
+                                    match open_out(rate, q.clone(), chimes.clone(), a.clone(), speaking.clone(), err_flag.clone()) {
+                                        Ok(ns) => s = ns,
+                                        Err(e) => {
+                                            crate::log::warn(&format!("speaker reopen failed: {e}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     drop(s);
                 }
                 Err(e) => {
@@ -484,7 +547,14 @@ impl Player {
     }
 }
 
-fn open_out(rate: u32, q: Arc<Mutex<VecDeque<i16>>>, armed: Arc<AtomicBool>, speaking: Arc<AtomicBool>) -> Result<cpal::Stream> {
+fn open_out(
+    rate: u32,
+    q: Arc<Mutex<VecDeque<i16>>>,
+    chimes: Arc<Mutex<VecDeque<i16>>>,
+    armed: Arc<AtomicBool>,
+    speaking: Arc<AtomicBool>,
+    err_flag: Arc<AtomicBool>,
+) -> Result<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let dev = cpal::default_host().default_output_device().ok_or_else(|| anyhow!("no speaker found"))?;
     let cfg = dev.default_output_config()?;
@@ -494,18 +564,18 @@ fn open_out(rate: u32, q: Arc<Mutex<VecDeque<i16>>>, armed: Arc<AtomicBool>, spe
     let scfg: cpal::StreamConfig = cfg.into();
     let step = rate as f64 / out_rate;
     let mut pos = 0f64;
+    let mut cpos = 0f64;
     let mut idle = 0u32;
-    let mut next = move |q: &mut VecDeque<i16>| -> Option<f32> {
-        // linear resample from `rate` to the device rate
+    let next_from = |q: &mut VecDeque<i16>, p: &mut f64| -> Option<f32> {
         if q.len() < 2 {
             return None;
         }
         let a = q[0] as f32 / 32768.0;
         let b = q[1] as f32 / 32768.0;
-        let s = a + (b - a) * pos as f32;
-        pos += step;
-        while pos >= 1.0 {
-            pos -= 1.0;
+        let s = a + (b - a) * *p as f32;
+        *p += step;
+        while *p >= 1.0 {
+            *p -= 1.0;
             q.pop_front();
             if q.len() < 2 {
                 break;
@@ -513,7 +583,10 @@ fn open_out(rate: u32, q: Arc<Mutex<VecDeque<i16>>>, armed: Arc<AtomicBool>, spe
         }
         Some(s)
     };
-    let err = |e| crate::log::warn(&format!("speaker: {e}"));
+    let err = move |e| {
+        crate::log::warn(&format!("speaker: {e}"));
+        err_flag.store(true, Ordering::SeqCst);
+    };
     macro_rules! build {
         ($t:ty, $conv:expr) => {
             dev.build_output_stream(
@@ -521,11 +594,14 @@ fn open_out(rate: u32, q: Arc<Mutex<VecDeque<i16>>>, armed: Arc<AtomicBool>, spe
                 move |data: &mut [$t], _: &cpal::OutputCallbackInfo| {
                     let conv = $conv;
                     let mut qq = q.lock().unwrap();
+                    let mut cq = chimes.lock().unwrap();
                     let mut any = false;
                     for frame in data.chunks_mut(ch) {
-                        let s = next(&mut qq);
+                        let s = next_from(&mut qq, &mut pos);
                         any |= s.is_some();
-                        let v = conv(s.unwrap_or(0.0));
+                        let c = next_from(&mut cq, &mut cpos).unwrap_or(0.0);
+                        let mix = (s.unwrap_or(0.0) + c).clamp(-1.0, 1.0);
+                        let v = conv(mix);
                         for x in frame.iter_mut() {
                             *x = v;
                         }
@@ -534,7 +610,6 @@ fn open_out(rate: u32, q: Arc<Mutex<VecDeque<i16>>>, armed: Arc<AtomicBool>, spe
                         idle = 0;
                     } else if armed.load(Ordering::Relaxed) {
                         idle += 1;
-                        // ~0.6 s of silence after audio = done speaking
                         if idle > 30 {
                             armed.store(false, Ordering::Relaxed);
                             speaking.store(false, Ordering::Relaxed);

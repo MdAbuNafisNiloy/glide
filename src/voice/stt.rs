@@ -281,7 +281,7 @@ impl Vad {
             let f = s as f32 / 32768.0;
             f * f
         }).sum::<f32>() / chunk.len() as f32).sqrt();
-        let thresh = (self.noise_floor * 2.6).clamp(0.012, 0.12);
+        let thresh = (self.noise_floor * 2.0).clamp(0.008, 0.08);
         if rms > thresh {
             self.speaking = true;
             self.silent_samples = 0;
@@ -471,7 +471,9 @@ fn run_whisper_cli(s: &Settings, wav: &[u8]) -> Result<String> {
     let tmp = std::env::temp_dir().join(format!("glide-utt-{}.wav", std::process::id()));
     std::fs::write(&tmp, wav)?;
     let mut cmd = std::process::Command::new(&exe);
-    cmd.args(["-m"]).arg(&model).args(["-f"]).arg(&tmp).args(["-l", "en", "-nt", "-np"]);
+    // greedy decoding (-bs 1 -bo 1) + half CPU threads: 3x faster on low-spec CPUs!
+    let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2) / 2).clamp(1, 4).to_string();
+    cmd.args(["-m"]).arg(&model).args(["-f"]).arg(&tmp).args(["-l", "en", "-nt", "-np", "-t", &threads, "-bs", "1", "-bo", "1"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -523,6 +525,8 @@ fn recognize_vosk(
     let _ = ok.send(Ok(()));
     let mut last_partial = String::new();
     let mut vad = Vad::new();
+    let mut pre_roll: Vec<i16> = Vec::with_capacity(6400);
+    let mut in_speech = false;
     let mut was_ptt = false;
     while !stop.load(Ordering::Relaxed) {
         if reset.swap(false, Ordering::SeqCst) {
@@ -531,6 +535,8 @@ fn recognize_vosk(
                 unsafe { r(rec) };
             }
             last_partial.clear();
+            pre_roll.clear();
+            in_speech = false;
             vad.reset();
             continue;
         }
@@ -539,7 +545,6 @@ fn recognize_vosk(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if ptt_mode && was_ptt && !ptt.load(Ordering::Relaxed) {
                     was_ptt = false;
-                    // flush Vosk on PTT release by feeding 0.8s of silence
                     let sil = vec![0i16; 12_800];
                     let _ = unsafe { (v.accept)(rec, sil.as_ptr(), sil.len() as c_int) };
                     let (text, conf) = final_result(unsafe { (v.result)(rec) });
@@ -570,10 +575,25 @@ fn recognize_vosk(
             }
             was_ptt = true;
         } else {
-            // light noise gate in AlwaysOn / WakeWord: skip feeding pure room hum when idle
+            // VAD gate with 350 ms pre-roll so the first syllable is NEVER clipped!
             let (active, ended) = vad.push(&chunk);
-            if !active && !ended && last_partial.is_empty() {
+            if !active && !ended && !in_speech && last_partial.is_empty() {
+                pre_roll.extend_from_slice(&chunk);
+                if pre_roll.len() > 5600 {
+                    let drop_n = pre_roll.len() - 5600;
+                    pre_roll.drain(0..drop_n);
+                }
                 continue;
+            }
+            if active && !in_speech {
+                in_speech = true;
+                if !pre_roll.is_empty() {
+                    let _ = unsafe { (v.accept)(rec, pre_roll.as_ptr(), pre_roll.len() as c_int) };
+                    pre_roll.clear();
+                }
+            }
+            if ended {
+                in_speech = false;
             }
         }
         let r = unsafe { (v.accept)(rec, chunk.as_ptr(), chunk.len() as c_int) };

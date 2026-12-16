@@ -9,7 +9,7 @@ pub struct Win {
     pub rect: (i32, i32, i32, i32), // x, y, w, h
 }
 
-pub use platform::{active, close, compositor_running, focus, list, maximize, minimize, snap};
+pub use platform::{active, close, compositor_running, focus, keep_above_own, list, maximize, minimize, snap};
 
 pub fn own_pid() -> u32 {
     std::process::id()
@@ -62,6 +62,8 @@ mod platform {
         wm_state: Atom,
         max_vert: Atom,
         max_horz: Atom,
+        state_above: Atom,
+        state_sticky: Atom,
         close_win: Atom,
         change_state: Atom,
     }
@@ -86,6 +88,8 @@ mod platform {
                     wm_state: atom(&c, "_NET_WM_STATE"),
                     max_vert: atom(&c, "_NET_WM_STATE_MAXIMIZED_VERT"),
                     max_horz: atom(&c, "_NET_WM_STATE_MAXIMIZED_HORZ"),
+                    state_above: atom(&c, "_NET_WM_STATE_ABOVE"),
+                    state_sticky: atom(&c, "_NET_WM_STATE_STICKY"),
                     close_win: atom(&c, "_NET_CLOSE_WINDOW"),
                     change_state: atom(&c, "WM_CHANGE_STATE"),
                 };
@@ -225,6 +229,24 @@ mod platform {
             Some(true)
         })
     }
+
+    /// Reinforce `_NET_WM_STATE_ABOVE` + `_NET_WM_STATE_STICKY` on Glide's own window
+    /// so newly launched or focused apps on X11/Cinnamon never cover the top island.
+    pub fn keep_above_own() {
+        let me = super::own_pid();
+        with(|x| {
+            for w in prop32(x, x.root, x.a.client_list, AtomEnum::WINDOW) {
+                let pid = prop32(x, w, x.a.pid, AtomEnum::CARDINAL).first().copied().unwrap_or(0);
+                if pid == me {
+                    let ev = ClientMessageEvent::new(32, w, x.a.wm_state, [1u32, x.a.state_above, x.a.state_sticky, 1, 0]);
+                    let _ = x.c.send_event(false, x.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev);
+                    let _ = x.c.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+                }
+            }
+            let _ = x.c.flush();
+            Some(())
+        });
+    }
 }
 
 #[cfg(windows)]
@@ -334,6 +356,8 @@ mod platform {
     pub fn close(id: u64) -> bool {
         unsafe { PostMessageW(Some(HWND(id as usize as *mut _)), WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0)).is_ok() }
     }
+
+    pub fn keep_above_own() {}
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -363,4 +387,5 @@ mod platform {
     pub fn close(_id: u64) -> bool {
         false
     }
+    pub fn keep_above_own() {}
 }

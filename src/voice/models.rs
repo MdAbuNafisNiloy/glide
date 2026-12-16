@@ -49,7 +49,7 @@ pub fn whisper_exe() -> Option<PathBuf> {
 }
 
 pub fn whisper_model_path(model: &str) -> PathBuf {
-    let name = if model.trim().is_empty() { "ggml-base.en.bin" } else { model.trim() };
+    let name = if model.trim().is_empty() { "ggml-tiny.en-q5_1.bin" } else { model.trim() };
     whisper_dir().join(name)
 }
 

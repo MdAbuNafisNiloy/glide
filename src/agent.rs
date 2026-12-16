@@ -150,19 +150,20 @@ struct Obs {
     crop: Option<(u32, u32, f64)>,
 }
 
-const SYSTEM: &str = r#"You are Glide, a fast, proactive computer-use assistant on {OS}. Reply with ONE JSON object only, no markdown or tool calls:
-{"say":"<under 14 words, or null>","plan":[<actions>],"done":<true if finished after these actions>,"ask":"<only if you must ask the user>"}
+const SYSTEM: &str = r#"You are Glide, a super-fast computer-use assistant on {OS}. Reply with ONE JSON object only, no markdown or tool calls:
+{"say":"<under 14 words, or null>","plan":[<actions>],"done":<true ONLY when the ENTIRE task is finished>,"ask":"<only if you must ask the user>"}
 Actions (coords use the element/image space; numbered tags [id] in screenshots match element ids):
 {"do":"click","id":12}  {"do":"click","target":"Compose button"}  {"do":"click","x":300,"y":200}  (+"n":2 double, "button":"right")
 {"do":"type","text":"hi","enter":true}  {"do":"key","keys":"ctrl+l"}  {"do":"scroll","dy":5}  {"do":"drag","x":1,"y":2,"x2":3,"y2":4}
+{"do":"stroke","points":[[x1,y1],[x2,y2],[x3,y3]]}  (fast continuous drawing curve/polygon!)
 {"do":"open","app":"firefox"}  {"do":"open","url":"https://..."}  {"do":"open","path":"~/Downloads"}  {"do":"focus","window":"title"}
 {"do":"window","op":"minimize|maximize|snap_left|snap_right|close","window":"optional"}
 {"do":"read"}  {"do":"clipboard","op":"read|write","text":"..."}  {"do":"shell","cmd":"..."}
 {"do":"remember","fact":"..."}  {"do":"remind","in_secs":300,"text":"..."}  {"do":"watch","window":"title","expect":"done","say":"Finished!"}
-{"do":"note","text":"Click here","x":1,"y":2}  {"do":"wait","ms":500}  {"do":"look"}
-Add "expect":"<what should be visible>" to key steps; Glide checks them locally/cheaply so you aren't called again.
+{"do":"note","text":"Click here","x":1,"y":2}  {"do":"wait","ms":300}  {"do":"look"}
+Put "expect":"<what should be visible>" ONLY on app/page transitions (like open or submit), NOT between burst clicks/drags/strokes.
 Add "risky":"<why>" only for paying, buying, deleting or sending a message.
-Rules: Plan the WHOLE task in one reply when possible (up to 12 steps), using "target" for future elements. Prefer read/clipboard/open/URLs/shortcuts/window over menus. Use "note" instead of clicking when the user says "show me how". Never type passwords or touch lock screens. For plain questions, answer concisely in "say" with plan:[] and done:true."#;
+Rules: Plan up to 40 burst steps in one reply! For drawing tasks, open the drawing app first (done:false), then on the next turn draw the WHOLE picture in one burst using multiple "stroke" actions. Never set done:true until EVERY part of the user's request is actually complete. Prefer read/clipboard/open/URLs/shortcuts/window over menus. Never type passwords or touch lock screens."#;
 
 pub fn system_prompt(s: &Settings) -> String {
     let os = if cfg!(windows) { "Windows" } else { "Linux" };
@@ -748,11 +749,9 @@ fn attach_frame(cx: &Ctx, o: &mut Obs) {
         return;
     }
     screen::HIDE_OVERLAY.store(true, Ordering::SeqCst);
-    (cx.notify)();
-    std::thread::sleep(Duration::from_millis(30));
+    std::thread::sleep(Duration::from_millis(10));
     let f = screen::capture().ok();
     screen::HIDE_OVERLAY.store(false, Ordering::SeqCst);
-    (cx.notify)();
     o.tiles = f.as_ref().map(screen::tiles);
     o.frame = f;
 }
@@ -1039,11 +1038,22 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
                     cx.emit(Ev::Say(say.clone()));
                 }
             }
-            for a in &plan.actions {
+            // Pre-resolve multiple unresolved "target" labels in ONE single batched Decision API call!
+            let batch_targets = batch_resolve_targets(cx, &plan.actions, &current);
+            for (idx, a) in plan.actions.iter().enumerate() {
                 if cx.stopped() {
                     return Ok("Stopped".into());
                 }
-                match exec(cx, a, &mut current, &mut stale, &mut typed_before, goal, &mut log) {
+                let mut a_run = a.clone();
+                if a_run.id.is_none() && a_run.x.is_none() {
+                    if let Some(t) = &a_run.target {
+                        if let Some(eid) = batch_targets.get(t) {
+                            a_run.id = Some(*eid);
+                        }
+                    }
+                }
+                let _ = idx;
+                match exec(cx, &a_run, &mut current, &mut stale, &mut typed_before, goal, &mut log) {
                     Ok(Flow::Next) => {
                         executed_actions.push(a.clone());
                         executed += 1;
@@ -1111,6 +1121,16 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
         }
         fails_in_a_row = 0;
         if plan.done {
+            // Premature-stop guard: if the request has a second part ("open X and draw/write Y")
+            // and we ONLY ran open/focus/wait so far, keep going to finish the second half!
+            let multi_part = goal.to_lowercase().contains(" and ") || goal.to_lowercase().contains(" then ");
+            let only_opened = !executed_actions.is_empty()
+                && executed_actions.iter().all(|a| matches!(a.kind.as_str(), "open" | "focus" | "wait"));
+            if multi_part && only_opened && main_calls < 3 {
+                notes = format!("{already}The app is now open. Now complete the rest of the user's request: {goal}");
+                force_image = true;
+                continue;
+            }
             if !executed_actions.is_empty() {
                 crate::skills::record_success(goal, &executed_actions, cx.s.auto_learn_routines);
             }
@@ -1350,6 +1370,49 @@ fn local_match_elem<'a>(elems: &'a [Elem], label: &str) -> Option<&'a Elem> {
     } else {
         None
     }
+}
+
+/// Batch-resolve multiple unresolved `target` labels in ONE single Decision API call
+/// (1 HTTP round trip instead of N sequential calls).
+fn batch_resolve_targets(cx: &Ctx, actions: &[Action], o: &Obs) -> std::collections::HashMap<String, u32> {
+    let mut map = std::collections::HashMap::new();
+    if !decision::enabled(&cx.s) || o.elems.is_empty() {
+        return map;
+    }
+    let mut unresolved: Vec<String> = vec![];
+    for a in actions {
+        if a.kind == "open" || a.kind == "focus" {
+            break; // later actions target a different window
+        }
+        if a.kind == "click" && a.id.is_none() && a.x.is_none() {
+            if let Some(t) = &a.target {
+                if local_match_elem(&o.elems, t).is_none() && !unresolved.contains(t) {
+                    unresolved.push(t.clone());
+                }
+            }
+        }
+    }
+    if unresolved.len() < 2 {
+        return map;
+    }
+    let mut choices: Vec<(String, String)> = o.elems.iter().take(180).map(|e| (e.id.to_string(), format!("{} \"{}\"", e.role, plan::clip(&e.name, 50)))).collect();
+    choices.push(("none".into(), "no listed element matches".into()));
+    let qs: Vec<Q> = unresolved
+        .iter()
+        .enumerate()
+        .map(|(i, label)| Q::pick(&format!("t{i}"), format!("Which element is \"{label}\"?"), choices.clone()))
+        .collect();
+    let ctx_text = format!("Window: {}\nElements:\n{}", o.win.as_ref().map(|w| w.title.as_str()).unwrap_or(""), a11y::render(&o.elems, 1.0));
+    if let Ok(ans) = decision::decide(&cx.s, &ctx_text, None, &qs) {
+        for (i, a) in ans.iter().enumerate() {
+            if a.pick != "none" && a.confidence > 0.5 {
+                if let (Some(label), Ok(id)) = (unresolved.get(i), a.pick.parse::<u32>()) {
+                    map.insert(label.clone(), id);
+                }
+            }
+        }
+    }
+    map
 }
 
 /// Find an element for a label: role-aware local match (with brief loading retry),
@@ -1596,6 +1659,18 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             *stale = true;
             a11y::invalidate();
         }
+        "stroke" => {
+            let raw = a.points.as_ref().ok_or_else(|| anyhow!("stroke needs points [[x,y],...]"))?;
+            let pts: Vec<(i32, i32)> = raw.iter().map(|p| to_screen(o, p[0], p[1])).collect();
+            if let Some(&(x0, y0)) = pts.first() {
+                set_cursor(cx, x0, y0);
+            }
+            cx.input.stroke(&pts)?;
+            if let Some(&(xn, yn)) = pts.last() {
+                set_cursor(cx, xn, yn);
+            }
+            needs_settle = false;
+        }
         "open" => {
             let before = wm::active().map(|w| w.id);
             result = if let Some(u) = &a.url {
@@ -1738,55 +1813,61 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
         std::thread::sleep(Duration::from_millis(settle));
     }
 
-    // Check expected result: 1) zero-cost local a11y/window check, 2) text-only Decision API, 3) vision Decision only if a11y is thin
+    // Checkpoint-only verification: NEVER block intra-window burst actions (drag/stroke/scroll/type/key)
+    // with a ~1s remote HTTP Decision call! Verify locally in ~1ms, and only call Decision API on real
+    // app/window transitions (`open`/`focus`/`shell`) or named-target clicks when local check is inconclusive.
+    let is_checkpoint = matches!(a.kind.as_str(), "open" | "focus" | "shell")
+        || (a.kind == "click" && a.target.is_some());
     if let Some(expect) = a.expect.as_ref().filter(|e| !e.trim().is_empty()) {
-        let mut ob = observe_fast(cx);
-        if local_expect_met(expect, &ob, prev_win) {
-            *o = ob;
-            *stale = false;
-            return Ok(Flow::Next);
-        }
-        if decision::enabled(&cx.s) {
-            let need_img = ob.elems.len() < 5 && decision::sees_images(&cx.s);
-            let img = if need_img {
-                attach_frame(cx, &mut ob);
-                img_of(cx, &ob, 768)
-            } else {
-                None
-            };
-            let input = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob));
-            match decision::decide(&cx.s, &input, img.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
-                Ok(ans) => {
-                    let mut p = ans[0].yes;
-                    *o = ob;
-                    *stale = false;
-                    if p < 0.35 && !cx.stopped() {
-                        std::thread::sleep(Duration::from_millis(550));
-                        a11y::invalidate();
-                        let mut ob2 = observe_fast(cx);
-                        if local_expect_met(expect, &ob2, prev_win) {
+        if is_checkpoint {
+            let mut ob = observe_fast(cx);
+            if local_expect_met(expect, &ob, prev_win) {
+                *o = ob;
+                *stale = false;
+                return Ok(Flow::Next);
+            }
+            if decision::enabled(&cx.s) {
+                let need_img = ob.elems.len() < 5 && decision::sees_images(&cx.s);
+                let img = if need_img {
+                    attach_frame(cx, &mut ob);
+                    img_of(cx, &ob, 768)
+                } else {
+                    None
+                };
+                let input = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob));
+                match decision::decide(&cx.s, &input, img.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
+                    Ok(ans) => {
+                        let mut p = ans[0].yes;
+                        *o = ob;
+                        *stale = false;
+                        if p < 0.35 && !cx.stopped() {
+                            std::thread::sleep(Duration::from_millis(450));
+                            a11y::invalidate();
+                            let mut ob2 = observe_fast(cx);
+                            if local_expect_met(expect, &ob2, prev_win) {
+                                *o = ob2;
+                                return Ok(Flow::Next);
+                            }
+                            let need_img2 = ob2.elems.len() < 5 && decision::sees_images(&cx.s);
+                            let img2 = if need_img2 {
+                                attach_frame(cx, &mut ob2);
+                                img_of(cx, &ob2, 768)
+                            } else {
+                                None
+                            };
+                            let input2 = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob2));
+                            if let Ok(a2) = decision::decide(&cx.s, &input2, img2.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
+                                p = a2[0].yes;
+                            }
                             *o = ob2;
-                            return Ok(Flow::Next);
                         }
-                        let need_img2 = ob2.elems.len() < 5 && decision::sees_images(&cx.s);
-                        let img2 = if need_img2 {
-                            attach_frame(cx, &mut ob2);
-                            img_of(cx, &ob2, 768)
-                        } else {
-                            None
-                        };
-                        let input2 = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob2));
-                        if let Ok(a2) = decision::decide(&cx.s, &input2, img2.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
-                            p = a2[0].yes;
+                        if p < 0.35 {
+                            log.push(format!("   check failed: expected \"{expect}\" (p={p:.2})"));
+                            return Ok(Flow::Replan(format!("After \"{desc}\" the expected result (\"{expect}\") is not on screen.")));
                         }
-                        *o = ob2;
                     }
-                    if p < 0.35 {
-                        log.push(format!("   check failed: expected \"{expect}\" (p={p:.2})"));
-                        return Ok(Flow::Replan(format!("After \"{desc}\" the expected result (\"{expect}\") is not on screen.")));
-                    }
+                    Err(e) => crate::log::warn(&format!("check skipped: {e}")),
                 }
-                Err(e) => crate::log::warn(&format!("check skipped: {e}")),
             }
         }
     }
