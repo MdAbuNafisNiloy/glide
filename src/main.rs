@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![recursion_limit = "512"]
 //! Glide: an open-source, voice-driven computer-use assistant.
 
 mod a11y;
