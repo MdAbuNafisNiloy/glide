@@ -1390,6 +1390,9 @@ impl GlideApp {
                     }
                 }
                 crate::live::LiveEv::TurnComplete => {
+                    if !self.partial.trim().is_empty() {
+                        crate::log::info(&format!("live heard: {}", crate::plan::clip(self.partial.trim(), 200)));
+                    }
                     self.live_reply_open = false;
                     self.partial.clear();
                 }

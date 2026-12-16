@@ -160,14 +160,12 @@ pub fn build_setup_payload(s: &Settings, resumption_handle: Option<&str>) -> Val
         "You are Glide Live, a real-time voice + screen desktop assistant on {os}. \
 You continuously hear the user's microphone and see their desktop screen frames.\n\
 Rules:\n\
-1. LIVE FILTERING: Ignore background chatter, TV/video audio, or speech not directed at you. Stay silent unless addressed or guiding an active task.\n\
-2. FAST ACTIONS: For quick clicks, typing, shortcuts, playing fast games (like 2048 using comma-separated arrow keys or repeat), video scrubbing (wait_visual), or drawing strokes, call `act_burst` immediately with a JSON array of actions.\n\
-3. OUTPUT CARD: Whenever the user asks you to show, write, color, resize, bold, underline, pin, score, or clear text on screen, call `update_output` immediately.\n\
-4. COMPLEX TASKS: For long multi-app workflows, call `delegate_task` so Glide's background planner executes it at full speed while you remain live to steer (`steer_task`) or halt (`stop_task`).\n\
-5. INSPECT: Call `get_screen_info` whenever you need exact accessibility element IDs, coordinates, active window title, or clock time.\n\
-6. CONCISE: Keep spoken/text replies super short, warm, and direct.\n\
-7. COORDINATES: every x, y, x2, y2 and stroke point in act_burst is on a 0-1000 grid over the WHOLE screen ((0,0) top-left, (1000,1000) bottom-right), the same way you point at things in an image. To click an element from get_screen_info, use its \"id\" instead of coordinates.\n\
-8. Act only on clear requests said to you. One wrong click costs more than a second of waiting."
+1. LISTEN FILTER: most of what you hear is NOT for you (TV, videos, music, people talking to each other). Stay silent and do nothing unless the user clearly speaks to you.\n\
+2. ANY REQUEST TO DO SOMETHING ON THE COMPUTER (open, click, type, write, play, search, draw, send, close, scroll...): call `delegate_task` IMMEDIATELY with the request in the user's own words, fixing obvious mis-hearings. Never wait, never ask first, never describe what you see. Glide's engine does the clicking: you cannot click.\n\
+3. CORRECTIONS while a task runs (\"no, the other one\", \"use chrome\"): call `steer_task`. \"Stop\", \"cancel\", \"enough\": call `stop_task`. A brand-new request: call `delegate_task` (it replaces the running one).\n\
+4. OUTPUT CARD: when the user asks you to show, write, color, resize, pin or clear text on screen, call `update_output`.\n\
+5. Questions you can answer from knowledge: answer in one or two short sentences, no tool.\n\
+6. Never call a tool for speech that was not clearly meant for you."
     );
     let mem = crate::memory::prompt_block(400);
     if !mem.is_empty() {
@@ -208,24 +206,6 @@ Rules:\n\
             },
             "tools": [{
                 "functionDeclarations": [
-                    {
-                        "name": "act_burst",
-                        "description": "Execute 1 to 25 ultra-fast desktop actions immediately (click, type, key, scroll, drag, stroke, open, window, wait_visual, wait). Uses Glide's 300+ clicks/min input engine and two-stage safety.",
-                        "parameters": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "actions_json": {
-                                    "type": "STRING",
-                                    "description": "JSON array of action objects, e.g. [{\"do\":\"key\",\"keys\":\"left,up,right,down\",\"repeat\":4,\"interval_ms\":35}] or [{\"do\":\"click\",\"target\":\"Play\"}] or [{\"do\":\"click\",\"x\":512,\"y\":300}]. x/y are on a 0-1000 grid over the whole screen."
-                                },
-                                "reason": {
-                                    "type": "STRING",
-                                    "description": "Short 2-5 word description of what this burst does"
-                                }
-                            },
-                            "required": ["actions_json"]
-                        }
-                    },
                     {
                         "name": "delegate_task",
                         "description": "Hand a complex multi-step desktop workflow to Glide's main planner + decision engine in the background while staying live on voice.",
@@ -716,6 +696,7 @@ fn handle_server_json(
             if !id.is_empty() && !seen_call_ids.insert(id.clone()) {
                 continue; // deduplicate across reconnects
             }
+            crate::log::info(&format!("live tool: {name} {}", crate::plan::clip(&args.to_string(), 200)));
             emit(LiveEv::Tool(name.clone()));
             let s2 = s.clone();
             let sh2 = sh.clone();
@@ -762,6 +743,14 @@ fn dispatch_live_tool(
             let goal = args["goal"].as_str().unwrap_or("").trim().to_string();
             if goal.is_empty() {
                 return "empty goal".into();
+            }
+            // a new request replaces the one running: stop it and let it wind down first
+            if sh.busy.load(Ordering::SeqCst) {
+                sh.stop.store(true, Ordering::SeqCst);
+                let t0 = Instant::now();
+                while sh.busy.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(4) {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
             }
             sh.stop.store(false, Ordering::SeqCst);
             agent::spawn(s.clone(), sh.clone(), agent_tx.clone(), notify.clone(), goal.clone());
@@ -867,7 +856,7 @@ mod tests {
         assert_eq!(p["setup"]["sessionResumption"]["handle"].as_str(), Some("handle-123"));
         assert!(p["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
         let decls = p["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        assert!(decls.iter().any(|d| d["name"] == "act_burst"));
+        assert!(!decls.iter().any(|d| d["name"] == "act_burst"), "Live must not click blind");
         assert!(decls.iter().any(|d| d["name"] == "update_output"));
         assert!(decls.iter().any(|d| d["name"] == "delegate_task"));
     }

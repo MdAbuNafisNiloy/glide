@@ -55,7 +55,9 @@ small orb waits at the top of your screen.
 
 ## What's new in 0.7.4
 
-- **Live clicks land where it points.** Gemini Live was never told what coordinates to use, so its clicks landed off screen or on the panel. It now points on Gemini's own 0-1000 grid over the screen, and Glide converts that to real pixels.
+- **Live is the ears, Glide does the work.** Gemini Live used to click by guessing pixel positions from a blurry 768-pixel picture of your screen it got once a second, with no checking, so it clicked off screen and typed the same thing three times. Live now only listens and filters. Every computer request goes to Glide's own engine, which clicks real buttons by id, reuses open apps, opens things while you're still talking, and checks each step.
+- **A new request replaces the running task**, with Live too.
+- **What Live heard and every tool it called is in the log.**
 
 ## What's new in 0.7.3
 
