@@ -56,6 +56,8 @@ small orb waits at the top of your screen.
 ## What's new in 0.8.1
 
 - **Gemini Live does the quick steps itself.** Live is always connected and sees the screen twice a second, so clicking a button, typing into a field, pressing keys, scrolling or a short drawing happens right away. It points on the 0-1000 grid, Glide converts that to exact pixels, and Live checks the next frames. The planner model only gets big jobs (several apps, long forms, more than ~10 steps).
+- **One request, one task.** Live sometimes sent the same request 8 times in 20 seconds, and each copy killed the one before, so a tab switch took 25 s. Repeats within 20 s are now dropped.
+- **No more text box over your apps.** Live's own replies (even a literal `<no speech>`) used to pop up in a card over the app. They now only go to the log; the card shows only when you ask Glide to show something.
 - **Follow-ups no longer kill the task.** "Finish it" or "make it bigger" while a task runs is added to that task.
 - **Faster in apps that draw their own buttons** (Photopea, games, canvases): Glide no longer waits 1.6 s for a button list that will never come.
 - `double_click`, `right_click` and `triple_click` from the model now work.

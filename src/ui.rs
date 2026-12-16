@@ -627,6 +627,8 @@ pub struct GlideApp {
     live: Option<crate::live::LiveSession>,
     live_status: String,
     live_reply_open: bool,
+    /// what Live said this turn (log only, never shown)
+    live_said: String,
     ctx: egui::Context,
 }
 
@@ -729,6 +731,7 @@ impl GlideApp {
             live: None,
             live_status: String::new(),
             live_reply_open: false,
+            live_said: String::new(),
             ctx: cc.egui_ctx.clone(),
             s,
         };
@@ -1378,20 +1381,22 @@ impl GlideApp {
                     }
                 }
                 crate::live::LiveEv::AssistantDelta(delta) => {
-                    let mut rep = self.sh.reply.lock().unwrap();
-                    if !self.live_reply_open {
-                        rep.title = format!("Live · {}", self.s.live_model);
-                        rep.set_text(delta);
-                        self.live_reply_open = true;
-                    } else {
-                        rep.text.push_str(&delta);
-                        rep.visible = true;
-                        rep.rev += 1;
+                    // Live's own chatter never goes on screen (it covered the app and
+                    // showed things like "<no speech>"); it is kept for the log only.
+                    // The card shows only when asked for (update_output).
+                    let d = delta.replace("<no speech>", "");
+                    if !d.trim().is_empty() {
+                        self.live_said.push_str(&d);
                     }
+                    self.live_reply_open = true;
                 }
                 crate::live::LiveEv::TurnComplete => {
                     if !self.partial.trim().is_empty() {
                         crate::log::info(&format!("live heard: {}", crate::plan::clip(self.partial.trim(), 200)));
+                    }
+                    if !self.live_said.trim().is_empty() {
+                        crate::log::info(&format!("live said: {}", crate::plan::clip(self.live_said.trim(), 200)));
+                        self.live_said.clear();
                     }
                     self.live_reply_open = false;
                     self.partial.clear();

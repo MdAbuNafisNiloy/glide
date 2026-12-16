@@ -161,7 +161,7 @@ pub fn build_setup_payload(s: &Settings, resumption_handle: Option<&str>) -> Val
 You continuously hear the user's microphone and see their desktop screen frames.\n\
 Rules:\n\
 1. LISTEN FILTER: most of what you hear is NOT for you (TV, videos, music, people talking to each other). Do nothing unless the user clearly speaks to you. Never speak; act and stay silent.\n\
-2. QUICK THINGS YOU DO YOURSELF with `act_burst`, right away: anything on the screen you see now that takes a few actions (click a button, type into a field, press keys, scroll, open a menu, a small drawing). Point on the 0-1000 grid over the whole screen; double-click is {\"do\":\"click\",\"n\":2}. Then watch the next frames: if it worked, do the next part; if not, try once more differently.\n\
+2. QUICK THINGS YOU DO YOURSELF with `act_burst`, right away: anything on the screen you see now that takes a few actions (click a button, type into a field, press keys, scroll, open a menu, a small drawing). Point on the 0-1000 grid over the whole screen; double-click is {{\"do\":\"click\",\"n\":2}}. Then watch the next frames: if it worked, do the next part; if not, try once more differently.\n\
 3. BIG JOBS go to `delegate_task`: several apps, long forms, writing a long text, anything over ~10 steps or needing exact element lists. Put the whole request in one goal.\n\
 4. WHILE A TASK RUNS: more about the same thing (\"finish it\", \"make the text bigger\", \"no, the other one\") is `steer_task`, never a new delegate_task. \"Stop\" is `stop_task`. Only a completely different request is a new delegate_task.\n\
 5. Use URLs and keyboard shortcuts when they are faster than clicking (ctrl+l then a URL, ctrl+t, ctrl+w, ctrl+f).\n\
@@ -765,6 +765,20 @@ fn dispatch_live_tool(
             let goal = args["goal"].as_str().unwrap_or("").trim().to_string();
             if goal.is_empty() {
                 return "empty goal".into();
+            }
+            // Live often sends the same request several times in a row: do it once
+            {
+                static LAST: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+                let key: String = goal.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect();
+                let key = key.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut g = LAST.lock().unwrap();
+                if let Some((k, t)) = g.as_ref() {
+                    if *k == key && t.elapsed() < Duration::from_secs(20) {
+                        crate::log::info(&format!("live: dropped repeat of \"{goal}\""));
+                        return "Already doing exactly that. Don't send it again.".into();
+                    }
+                }
+                *g = Some((key, Instant::now()));
             }
             // Live tends to re-delegate the same job ("finish it"): while a task runs,
             // that is a correction to it, not a reason to kill it. A different job
