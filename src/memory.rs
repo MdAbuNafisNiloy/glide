@@ -131,19 +131,28 @@ pub fn prompt_block(max_chars: usize) -> String {
 }
 
 pub fn format_block(m: &Memory, max_chars: usize) -> String {
-    if m.user_name.trim().is_empty() && m.facts.is_empty() {
+    if (m.user_name.trim().is_empty() && m.facts.is_empty()) || max_chars == 0 {
         return String::new();
     }
     let mut out = String::new();
     if !m.user_name.trim().is_empty() {
-        out.push_str(&format!("User's name: {}\n", m.user_name.trim()));
+        let line = format!("User's name: {}\n", m.user_name.trim());
+        if line.len() <= max_chars {
+            out.push_str(&line);
+        }
     }
     if !m.facts.is_empty() {
-        out.push_str("Remembered facts about the user:\n");
+        let header = "Remembered facts about the user:\n";
+        let mut header_added = false;
         for f in m.facts.iter().rev() {
             let line = format!("- {}\n", f.text);
-            if out.len() + line.len() > max_chars {
+            let need = if header_added { line.len() } else { header.len() + line.len() };
+            if out.len() + need > max_chars {
                 break;
+            }
+            if !header_added {
+                out.push_str(header);
+                header_added = true;
             }
             out.push_str(&line);
         }

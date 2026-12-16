@@ -139,23 +139,25 @@ pub fn split_clauses(utt: &str) -> Vec<String> {
     let mut cur = utt.trim().to_string();
     for _ in 0..8 {
         let low = cur.to_lowercase();
-        let mut split_at: Option<(usize, usize)> = None;
-        for sep in [", and then ", " and then ", ", then ", " then ", ", and ", " and "] {
+        let mut best: Option<(usize, usize)> = None;
+        for sep in [", and then ", " and then ", ", then ", " then ", ", and ", " and ", ", "] {
             if let Some(i) = find_unquoted(&low, sep) {
                 let left = cur[..i].trim();
                 let right = cur[i + sep.len()..].trim();
                 if left.is_empty() || right.is_empty() {
                     continue;
                 }
-                // don't split "search for cats and dogs" unless right side looks like a fresh action
-                if sep == " and " && !looks_like_clause_start(right) {
+                // don't split "search for cats and dogs" or comma phrases unless right side looks like a fresh action
+                if matches!(sep, " and " | ", ") && !looks_like_clause_start(right) {
                     continue;
                 }
-                split_at = Some((i, sep.len()));
-                break;
+                // pick the earliest separator left-to-right (prefer longer separator at same position)
+                if best.map(|(bi, bl)| i < bi || (i == bi && sep.len() > bl)).unwrap_or(true) {
+                    best = Some((i, sep.len()));
+                }
             }
         }
-        match split_at {
+        match best {
             Some((i, len)) => {
                 out.push(cur[..i].trim().to_string());
                 cur = cur[i + len..].trim().to_string();
