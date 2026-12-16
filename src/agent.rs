@@ -225,6 +225,8 @@ struct Ctx {
     input: Input,
     /// what was last said in this task, so a model that repeats "On it." each round is only heard once
     last_said: std::sync::Mutex<String>,
+    /// browser window this task already opened a page in: later pages reuse its tab
+    web_win: Option<u64>,
 }
 
 impl Ctx {
@@ -314,7 +316,7 @@ pub fn spawn(s: Settings, sh: Arc<Shared>, tx: Sender<Ev>, notify: Notify, goal:
         let earcons = s.earcons;
         let result = match Input::new(speed) {
             Ok(input) => {
-                let mut cx = Ctx { s, sh: sh.clone(), tx: tx.clone(), notify: notify.clone(), input, last_said: Default::default() };
+                let mut cx = Ctx { s, sh: sh.clone(), tx: tx.clone(), notify: notify.clone(), input, last_said: Default::default(), web_win: None };
                 run(&mut cx, &goal)
             }
             Err(e) => Err(e),
@@ -639,14 +641,14 @@ fn do_local(cx: &mut Ctx, l: &Local) -> Result<LocalOut> {
     match l {
         Local::OpenApp(a) => {
             cx.emit(Ev::Progress(l.describe()));
-            crate::apps::open_app(a)?;
+            open_app_reuse(cx, a)?;
             a11y::invalidate();
             wait_new_window(cx, before);
             Ok(LocalOut::Done(l.describe()))
         }
         Local::OpenUrl { url, browser } => {
             cx.emit(Ev::Progress(l.describe()));
-            crate::apps::open_url(url, browser.as_deref())?;
+            open_url_reuse(cx, url, browser.as_deref())?;
             a11y::invalidate();
             wait_new_window(cx, before);
             Ok(LocalOut::Done(l.describe()))
@@ -890,6 +892,60 @@ fn wait_new_window(cx: &Ctx, before: Option<u64>) {
     }
 }
 
+const BROWSERS: [&str; 9] = ["firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi", "librewolf", "zen"];
+
+fn is_browser(w: &Win) -> bool {
+    let a = w.app.to_lowercase();
+    BROWSERS.iter().any(|b| a.contains(b))
+}
+
+/// An app that is already running is brought to the front, not started again:
+/// a second launch means a second window or tab and a confused next step.
+fn open_app_reuse(cx: &mut Ctx, app: &str) -> Result<String> {
+    let q = app.trim().to_lowercase();
+    if q.len() >= 3 {
+        let running = wm::others().into_iter().find(|w| {
+            let a = w.app.to_lowercase();
+            a == q || a.contains(&q) || (a.len() >= 3 && q.contains(&a))
+        });
+        if let Some(w) = running {
+            wm::focus(w.id);
+            std::thread::sleep(Duration::from_millis(120));
+            cx.emit(Ev::Step(format!("{} is already open", app)));
+            return Ok(format!("{} (already open, brought to front)", w.title));
+        }
+    }
+    crate::apps::open_app(app)
+}
+
+/// The first page of a task opens normally; every later one goes into that
+/// same browser tab (ctrl+L, URL, Enter) instead of piling up new tabs.
+fn open_url_reuse(cx: &mut Ctx, url: &str, browser: Option<&str>) -> Result<String> {
+    if browser.map(|b| b.trim().is_empty()).unwrap_or(true) {
+        if let Some(id) = cx.web_win {
+            if let Some(w) = wm::others().into_iter().find(|w| w.id == id && is_browser(w)) {
+                wm::focus(w.id);
+                std::thread::sleep(Duration::from_millis(120));
+                cx.input.keys("ctrl+l")?;
+                std::thread::sleep(Duration::from_millis(60));
+                cx.input.type_text(&crate::apps::normalize_url(url))?;
+                cx.input.keys("enter")?;
+                return Ok(format!("{url} (same tab)"));
+            }
+        }
+    }
+    let r = crate::apps::open_url(url, browser)?;
+    // remember the browser window the page landed in
+    for _ in 0..30 {
+        if let Some(w) = wm::active().filter(is_browser) {
+            cx.web_win = Some(w.id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(r)
+}
+
 fn is_canvas_app(w: Option<&Win>) -> bool {
     let Some(w) = w else { return false };
     let t = format!("{} {}", w.app.to_lowercase(), w.title.to_lowercase());
@@ -1069,13 +1125,15 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
         // ---- observe (a11y FIRST; parallel pixels on canvas apps or when force_image is set!)
         cx.emit(Ev::Status("Looking".into()));
         let active_now = wm::active().filter(|w| w.pid != wm::own_pid());
-        let mut probe = if pre_obs.is_none() && (force_image || !cx.s.screenshot_only_when_needed || is_canvas_app(active_now.as_ref())) {
+        // web pages and canvases are only half described by the element list: look at them
+        let visual_app = is_canvas_app(active_now.as_ref()) || active_now.as_ref().map(is_browser).unwrap_or(false);
+        let mut probe = if pre_obs.is_none() && (force_image || !cx.s.screenshot_only_when_needed || visual_app) {
             observe_with_frame_parallel(cx)
         } else {
             pre_obs.take().unwrap_or_else(|| observe_fast(cx))
         };
         let thin = probe.elems.iter().filter(|e| !e.name.trim().is_empty()).count() < 3;
-        let want_image = force_image || thin || !cx.s.screenshot_only_when_needed;
+        let want_image = force_image || thin || visual_app || !cx.s.screenshot_only_when_needed;
         let mut image = None;
         let mut img_note = String::new();
         if want_image {
@@ -1942,11 +2000,11 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
         "open" => {
             let before = wm::active().map(|w| w.id);
             result = if let Some(u) = &a.url {
-                crate::apps::open_url(u, a.browser.as_deref())?
+                open_url_reuse(cx, u, a.browser.as_deref())?
             } else if let Some(p) = &a.path {
                 crate::apps::open_path(p)?
             } else if let Some(app) = &a.app {
-                crate::apps::open_app(app)?
+                open_app_reuse(cx, app)?
             } else {
                 return Err(anyhow!("open needs app, url or path"));
             };
@@ -2256,6 +2314,7 @@ pub fn run_burst_actions(
         notify: notify.clone(),
         input,
         last_said: Mutex::new(String::new()),
+        web_win: None,
     };
     let mut obs = observe_fast(&cx);
     let mut stale = false;

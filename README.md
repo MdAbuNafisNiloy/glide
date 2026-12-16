@@ -62,6 +62,8 @@ small orb waits at the top of your screen.
 - **No stuck mouse button.** A stroke always releases the button, even if it fails halfway.
 - **Silent by default.** It listens, shows text and acts; turn voice replies back on in Settings → Voice.
 - **Plays the first match.** "Play X" opens YouTube videos-only results and plays the first one, no re-searching.
+- **No more pile of tabs and windows.** An app that's already running is brought to the front instead of launched again, and later pages in a task load in the same browser tab.
+- **Sees web pages and canvases.** When a browser or drawing app is in front, the model gets the screenshot too (only the changed part when little changed), not just the element list.
 - Models that reject `reasoning_effort: none` now step to `minimal` before `low`.
 
 ## What's new in 0.6
