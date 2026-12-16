@@ -59,6 +59,11 @@ pub fn find(query: &str) -> Option<App> {
     if q.is_empty() {
         return None;
     }
+    // misheard filler ("open from", "open a little too") is never an app name
+    const NOT_APPS: [&str; 22] = ["from", "the", "a", "an", "it", "that", "this", "too", "to", "little", "a little", "a little too", "one", "me", "you", "him", "her", "them", "up", "on", "in", "something"];
+    if NOT_APPS.contains(&q.as_str()) || q.len() < 3 {
+        return None;
+    }
     let mut best: Option<(f64, &App)> = None;
     for a in index() {
         let n = norm(&a.name);

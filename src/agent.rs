@@ -502,6 +502,31 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
         return Ok(r);
     }
 
+    // 0b) Heard, not typed, and not an obvious command: make sure it was said to
+    // Glide before anything acts on it (a local shortcut would happily "open"
+    // whatever app sounds like background chatter)
+    let voice = cx.sh.from_voice.load(Ordering::SeqCst);
+    let mut routed = false;
+    if voice && decision::enabled(&cx.s) && !is_obvious_computer_task(goal) {
+        let choices = vec![
+            ("computer".into(), "a clear request to operate this computer: open, click, type, play, search, write".into()),
+            ("knowledge".into(), "a question or small talk clearly said to the assistant".into()),
+            ("ignore".into(), "not said to an assistant: background TV or video, music lyrics, talking to someone else, half sentences, or speech-recognition garbage".into()),
+        ];
+        let qs = [Q::pick("route", "This was picked up by the always-on microphone of a voice assistant that operates this computer. Most of what it hears is NOT meant for it. What is it?", choices)];
+        if let Ok(a) = decision::decide(&cx.s, goal, None, &qs) {
+            routed = true;
+            let (pick, conf) = (a[0].pick.as_str(), a[0].confidence);
+            if pick == "ignore" && conf > 0.5 || pick == "computer" && conf < 0.75 || pick == "knowledge" && conf < 0.75 {
+                crate::log::info(&format!("not for Glide ({pick} {conf:.2}): {goal}"));
+                return Ok(IGNORED.into());
+            }
+            if pick == "knowledge" && !references_screen(goal) {
+                return answer_only(cx, goal);
+            }
+        }
+    }
+
     // 1) Instant direct web search (0 ms) + multi-clause local fast path
     if let Some(l) = local::parse_direct_search(goal) {
         if let Ok(LocalOut::Done(msg)) = do_local(cx, &l) {
@@ -611,10 +636,9 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
 
     // 3) Parallel speculative observation + Decision Router
     // Skip the ~700 ms router call when the request is obviously a computer-use or output-styling action!
-    let voice = cx.sh.from_voice.load(Ordering::SeqCst);
     let obvious_action = is_obvious_computer_task(&tail_goal);
     let mut pre_obs: Option<Obs> = None;
-    if decision::enabled(&cx.s) && cx.s.use_router && !obvious_action && (voice || looks_like_question(&tail_goal)) && remaining_idx == 0 {
+    if decision::enabled(&cx.s) && cx.s.use_router && !routed && !obvious_action && (voice || looks_like_question(&tail_goal)) && remaining_idx == 0 {
         // Speculatively read a11y tree on a background thread while the router runs!
         let s_obs = cx.s.clone();
         let obs_handle = std::thread::spawn(move || observe_fast_settings(&s_obs));

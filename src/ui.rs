@@ -1231,9 +1231,7 @@ impl GlideApp {
                     // speech that wasn't for Glide: forget it quietly
                     self.status = "Ready".into();
                     if let Some(i) = self.lines.iter().rposition(|l| matches!(l, Line::You(_))) {
-                        if let Line::You(t) = self.lines.remove(i) {
-                            self.heard_hint = Some((t, Instant::now()));
-                        }
+                        let _ = self.lines.remove(i);
                     }
                     self.now_doing.clear();
                     self.next_in_queue();
@@ -1436,10 +1434,11 @@ impl GlideApp {
                 }
                 match h {
                     stt::Heard::Partial(p) => {
-                        self.partial = p;
                         if self.sh.pending_ok.lock().unwrap().is_none() {
-                            agent::early_open(&self.sh, &self.partial);
+                            agent::early_open(&self.sh, &p);
                         }
+                        // one or two words is usually noise: show the words only once it's a sentence
+                        self.partial = if p.split_whitespace().count() >= 3 { p } else { String::new() };
                     }
                     stt::Heard::Final(f, conf) => {
                         self.partial.clear();
@@ -1471,7 +1470,7 @@ impl GlideApp {
                 }
                 None => {
                     crate::log::info(&format!("dropped (not a request, conf {conf:.2}): {f}"));
-                    self.heard_hint = Some((f, Instant::now()));
+                    // noise is logged, never shown
                 }
             }
         }
@@ -3430,7 +3429,7 @@ fn heard_with_mode(text: &str, conf: f32, pending: bool, busy: bool, mode: Voice
         return Some(orig);
     }
     // any other clear sentence: the decision model tells a request from background talk
-    if words.len() >= 3 && conf >= 0.8 {
+    if words.len() >= 4 && conf >= 0.9 {
         return Some(orig);
     }
     None
