@@ -132,11 +132,12 @@ enum Form {
     Settings,
 }
 
-/// A card that drops out under the task bar.
+/// A card that drops out under the task bar or island.
 #[derive(PartialEq, Clone)]
 enum Card {
     Approve(String),
     Waiting(String),
+    Reply(agent::ReplyState),
 }
 
 impl Card {
@@ -144,6 +145,16 @@ impl Card {
         match self {
             Card::Approve(_) => REVIEW_H,
             Card::Waiting(_) => WAIT_H,
+            Card::Reply(rep) => {
+                let chars_per_line = (560.0 / (rep.font_size * 0.54)).max(16.0);
+                let mut lines = 0.0f32;
+                for para in rep.text.split('\n') {
+                    let len = para.chars().count().max(1) as f32;
+                    lines += (len / chars_per_line).ceil();
+                }
+                let body_h = lines * (rep.font_size * 1.42);
+                (54.0 + body_h + 18.0).clamp(98.0, 340.0)
+            }
         }
     }
 }
@@ -596,6 +607,9 @@ pub struct GlideApp {
     /// edit buffers for Settings → Memory
     mem_name_buf: String,
     mem_fact_buf: String,
+    /// tracks whether the current task already wrote/styled the persistent Reply Card
+    reply_rev_at_task_start: u64,
+    reply_started_this_task: bool,
     ctx: egui::Context,
 }
 
@@ -693,6 +707,8 @@ impl GlideApp {
             follow_up_until: None,
             mem_name_buf,
             mem_fact_buf: String::new(),
+            reply_rev_at_task_start: 0,
+            reply_started_this_task: false,
             ctx: cc.egui_ctx.clone(),
             s,
         };
@@ -953,6 +969,8 @@ impl GlideApp {
     fn start_task(&mut self, text: String) {
         self.task_started = Some(Instant::now());
         self.spoke_this_task = false;
+        self.reply_rev_at_task_start = self.sh.reply.lock().unwrap().rev;
+        self.reply_started_this_task = false;
         self.sh.from_voice.store(self.voice_next, Ordering::SeqCst);
         self.first_step_said = false;
         *self.sh.target_window.lock().unwrap() = LAST_FOREIGN.lock().unwrap().clone();
@@ -1042,12 +1060,36 @@ impl GlideApp {
                 }
                 Ev::Say(t) => {
                     self.lines.push(Line::Glide(t.clone()));
+                    {
+                        let mut rep = self.sh.reply.lock().unwrap();
+                        if self.reply_started_this_task {
+                            rep.append_inline(&t);
+                        } else if rep.rev == self.reply_rev_at_task_start {
+                            rep.title.clear();
+                            rep.set_text(t.clone());
+                            self.reply_started_this_task = true;
+                        }
+                    }
                     self.speak(&t);
                 }
                 Ev::Ask(q) => {
                     self.lines.push(Line::Glide(q.clone()));
                     self.status = "Waiting for you".into();
+                    {
+                        let mut rep = self.sh.reply.lock().unwrap();
+                        rep.title = "Question".into();
+                        rep.set_text(q.clone());
+                        self.reply_started_this_task = true;
+                    }
                     self.speak(&q);
+                }
+                Ev::AudioToggle(on) => {
+                    self.s.speak_replies = on;
+                    if !on {
+                        self.tts.stop();
+                    }
+                    let _ = self.s.save();
+                    self.notice = Some((if on { "Audio replies on".into() } else { "Audio replies muted".into() }, Instant::now()));
                 }
                 Ev::Done(m) if m == agent::IGNORED => {
                     // speech that wasn't for Glide: forget it quietly
@@ -1074,6 +1116,15 @@ impl GlideApp {
                     } else if m == "Stopped" {
                         self.lines.push(Line::Step("Stopped".into()));
                     }
+                    // Keep substantive replies visible in the persistent Reply Card
+                    // without overwriting when the task already updated/styled/hid the card itself.
+                    if !self.reply_started_this_task && is_card_worthy_done(&m) {
+                        let mut rep = self.sh.reply.lock().unwrap();
+                        if rep.rev == self.reply_rev_at_task_start {
+                            rep.title.clear();
+                            rep.set_text(m.clone());
+                        }
+                    }
                     self.done_at = Some((Instant::now(), if m == "Done" { "Done".to_string() } else { m.clone() }));
                     let same = self.said_recent.iter().any(|(w, t)| w.elapsed() < Duration::from_secs(15) && t.trim_end_matches('.').eq_ignore_ascii_case(m.trim_end_matches('.')));
                     if m != "Stopped" && !same {
@@ -1086,6 +1137,11 @@ impl GlideApp {
                 Ev::Error(e) => {
                     self.status = "Ready".into();
                     self.lines.push(Line::Err(e.clone()));
+                    {
+                        let mut rep = self.sh.reply.lock().unwrap();
+                        rep.title = "Error".into();
+                        rep.set_text(e.clone());
+                    }
                     self.notice = Some((format!("Couldn't finish: {}", crate::plan::clip(&e, 80)), Instant::now()));
                     self.speak(&format!("Sorry, {}", crate::plan::clip(&e, 90)));
                     self.now_doing.clear();
@@ -1134,6 +1190,11 @@ impl GlideApp {
                     earcon::play(Earcon::Alert, self.s.earcons);
                     self.notice = Some((msg.clone(), Instant::now()));
                     self.lines.push(Line::Glide(msg.clone()));
+                    {
+                        let mut rep = self.sh.reply.lock().unwrap();
+                        rep.title = "Alert".into();
+                        rep.set_text(msg.clone());
+                    }
                     self.speak(&msg);
                 }
                 ProactiveEv::Suggest(sug) => {
@@ -1236,13 +1297,17 @@ impl GlideApp {
         }
     }
 
-    /// A card under the task bar: a safety review, or a pause for a lock screen or password.
+    /// A card under the task bar or island: safety review, lock/password pause, or persistent reply card.
     fn card(&self) -> Option<Card> {
         if let Some(q) = self.sh.pending_ok.lock().unwrap().clone() {
             return Some(Card::Approve(q));
         }
         if self.sh.busy.load(Ordering::SeqCst) && self.status.starts_with("Waiting for") {
             return Some(Card::Waiting(self.status.clone()));
+        }
+        let rep = self.sh.reply.lock().unwrap().clone();
+        if rep.visible && !rep.text.trim().is_empty() {
+            return Some(Card::Reply(rep));
         }
         None
     }
@@ -1482,6 +1547,26 @@ impl GlideApp {
             }
             if ui.button(if self.mic_on { "Mute the microphone" } else { "Turn the microphone on" }).clicked() {
                 self.orb_clicked();
+                ui.close();
+            }
+            if ui.button(if self.s.speak_replies { "Mute audio replies" } else { "Turn audio replies on" }).clicked() {
+                self.s.speak_replies = !self.s.speak_replies;
+                if !self.s.speak_replies {
+                    self.tts.stop();
+                }
+                let _ = self.s.save();
+                ui.close();
+            }
+            let (rep_vis, rep_has) = {
+                let r = self.sh.reply.lock().unwrap();
+                (r.visible, !r.text.trim().is_empty())
+            };
+            if rep_has && ui.button(if rep_vis { "Hide reply card" } else { "Show last reply" }).clicked() {
+                let mut r = self.sh.reply.lock().unwrap();
+                r.visible = !r.visible;
+                if !r.visible {
+                    r.pinned = false;
+                }
                 ui.close();
             }
             if ui.button("Settings").clicked() {
@@ -1784,6 +1869,113 @@ impl GlideApp {
                 p.text(br.center(), egui::Align2::CENTER_CENTER, "Stop task", egui::FontId::proportional(13.5), pal().text);
                 if resp.clicked() {
                     self.stop();
+                }
+            }
+            Card::Reply(rep) => {
+                let rad = 20.0_f32.min(r.height() / 2.0);
+                if let Some([br, bg, bb]) = rep.bg {
+                    p.rect_filled(r.shrink(1.0), (rad - 1.0).max(0.0), Color32::from_rgba_unmultiplied(br, bg, bb, 68));
+                }
+                if rep.pinned {
+                    p.rect_stroke(r, rad, egui::Stroke::new(1.4, pal().accent.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+                }
+                let mut smaller = false;
+                let mut bigger = false;
+                let mut do_copy = false;
+                let mut toggle_audio = false;
+                let mut toggle_pin = false;
+                let mut do_close = false;
+                let speak_on = self.s.speak_replies;
+                let inner = r.shrink2(egui::vec2(16.0, 10.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
+                        let dot_c = if rep.title.eq_ignore_ascii_case("error") { RED } else if rep.pinned { pal().teal } else { pal().accent };
+                        ui.painter().circle_filled(dot_r.center(), 3.5, dot_c);
+                        let hdr = if rep.title.is_empty() { "GLIDE".to_string() } else { rep.title.to_uppercase() };
+                        ui.label(RichText::new(hdr).size(11.0).strong().color(pal().muted));
+                        if rep.pinned {
+                            ui.label(RichText::new("· pinned").size(11.0).color(pal().teal));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui.add(egui::Button::new(RichText::new("×").size(13.0)).small()).on_hover_text("Dismiss reply (Esc)").clicked() {
+                                do_close = true;
+                            }
+                            let pin_lbl = if rep.pinned { "Pinned" } else { "Pin" };
+                            let pin_btn = egui::Button::new(RichText::new(pin_lbl).size(11.5).color(if rep.pinned { Color32::WHITE } else { pal().text }))
+                                .fill(if rep.pinned { pal().accent } else { pal().surface2 })
+                                .small();
+                            if ui.add(pin_btn).on_hover_text("Keep card pinned on screen").clicked() {
+                                toggle_pin = true;
+                            }
+                            let aud_lbl = if speak_on { "Audio: On" } else { "Muted" };
+                            let aud_btn = egui::Button::new(RichText::new(aud_lbl).size(11.5).color(if speak_on { pal().accent } else { pal().muted }))
+                                .fill(pal().surface2)
+                                .small();
+                            if ui.add(aud_btn).on_hover_text("Toggle spoken audio replies (optional)").clicked() {
+                                toggle_audio = true;
+                            }
+                            if ui.add(egui::Button::new(RichText::new("Copy").size(11.5)).small()).on_hover_text("Copy reply text").clicked() {
+                                do_copy = true;
+                            }
+                            if ui.add(egui::Button::new(RichText::new("A+").size(11.5)).small()).on_hover_text("Larger text").clicked() {
+                                bigger = true;
+                            }
+                            if ui.add(egui::Button::new(RichText::new("A-").size(11.5)).small()).on_hover_text("Smaller text").clicked() {
+                                smaller = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let sep = ui.available_rect_before_wrap();
+                    ui.painter().hline(sep.left()..=sep.right(), sep.top(), egui::Stroke::new(1.0, pal().border));
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().id_salt("reply-card-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                        let col = rep.color.map(|[cr, cg, cb]| Color32::from_rgb(cr, cg, cb)).unwrap_or(pal().text);
+                        let mut rt = RichText::new(&rep.text).size(rep.font_size).color(col);
+                        if rep.bold {
+                            rt = rt.strong();
+                        }
+                        if rep.italic {
+                            rt = rt.italics();
+                        }
+                        if rep.mono {
+                            rt = rt.monospace();
+                        }
+                        ui.add(egui::Label::new(rt).wrap().selectable(true));
+                    });
+                });
+                if !rep.pinned && !self.input_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    do_close = true;
+                }
+                if smaller || bigger || toggle_pin || do_close {
+                    let mut st = self.sh.reply.lock().unwrap();
+                    if smaller {
+                        st.font_size = (st.font_size - 2.0).clamp(11.0, 42.0);
+                    }
+                    if bigger {
+                        st.font_size = (st.font_size + 2.0).clamp(11.0, 42.0);
+                    }
+                    if toggle_pin {
+                        st.pinned = !st.pinned;
+                    }
+                    if do_close {
+                        st.visible = false;
+                        st.pinned = false;
+                    }
+                    st.rev += 1;
+                }
+                if do_copy {
+                    ui.ctx().copy_text(rep.text.clone());
+                    self.notice = Some(("Copied reply".into(), Instant::now()));
+                }
+                if toggle_audio {
+                    self.s.speak_replies = !self.s.speak_replies;
+                    if !self.s.speak_replies {
+                        self.tts.stop();
+                    }
+                    let _ = self.s.save();
                 }
             }
         }
@@ -2428,7 +2620,7 @@ impl GlideApp {
 
     fn tab_voice(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.s.voice_enabled, "Listen with the microphone");
-        ui.checkbox(&mut self.s.speak_replies, "Speak replies out loud");
+        ui.checkbox(&mut self.s.speak_replies, "Speak replies out loud (optional — replies always stay on screen)");
         ui.checkbox(&mut self.s.speak_progress, "Also say each step (the mic can't hear you while Glide talks)");
         ui.checkbox(&mut self.s.earcons, "Play subtle sound cues (wake, done, review, timers)");
         ui.add_space(6.0);
@@ -3395,7 +3587,7 @@ impl eframe::App for GlideApp {
             self.levels.pop_front();
         }
         let form = self.form();
-        let card = if matches!(form, Form::Hud | Form::Input | Form::Details) { self.card() } else { None };
+        let card = if form != Form::Settings { self.card() } else { None };
         let card_h = card.as_ref().map(|c| c.height()).unwrap_or(0.0);
         // targets: the cloud's opacity, the main shape (size and how far down), the card and the step list
         let (cloud_t, main_t, main_y_t) = match form {
@@ -3463,8 +3655,9 @@ impl eframe::App for GlideApp {
             // ---- the main shape
             let body = egui::Rect::from_min_size(egui::pos2(cx - aw / 2.0, top + ay), egui::vec2(aw, ah));
             let island = matches!(form, Form::Cloud | Form::Chip | Form::Hud) && ah <= ISLAND_WORK_H + 0.5;
+            let card_warn = matches!(card, Some(Card::Approve(_)) | Some(Card::Waiting(_)));
             if island {
-                paint_island(&p, body, t, self.sh.busy.load(Ordering::SeqCst), card.is_some());
+                paint_island(&p, body, t, self.sh.busy.load(Ordering::SeqCst), card_warn);
                 if settled && form != Form::Hud {
                     self.island_menu(ui, body);
                 }
@@ -3475,7 +3668,7 @@ impl eframe::App for GlideApp {
             // ---- the card under the task bar
             let card_r = egui::Rect::from_min_size(egui::pos2(cx - HUD.x / 2.0, top + main_t.y + GAP), egui::vec2(HUD.x, ach * ac));
             if ac > 0.02 && ach > 1.0 {
-                let edge = if matches!(card, Some(Card::Approve(_)) | Some(Card::Waiting(_))) || ac < 1.0 { Some(WARN) } else { None };
+                let edge = if card_warn { Some(WARN) } else { None };
                 paint_glass(&p, card_r, 20.0_f32.min(card_r.height() / 2.0), edge);
             }
             // ---- the step list
@@ -3497,8 +3690,18 @@ impl eframe::App for GlideApp {
                 crate::wm::keep_above_own();
             }
             match form {
-                Form::Cloud => self.idle_row(ui, body),
-                Form::Chip => self.chip_row(ui, body),
+                Form::Cloud => {
+                    self.idle_row(ui, body);
+                    if let Some(c) = &card {
+                        self.card_ui(ui, card_r, c);
+                    }
+                }
+                Form::Chip => {
+                    self.chip_row(ui, body);
+                    if let Some(c) = &card {
+                        self.card_ui(ui, card_r, c);
+                    }
+                }
                 Form::Hud | Form::Input | Form::Details => {
                     if form == Form::Hud {
                         self.work_row(ui, body);
@@ -3578,6 +3781,34 @@ fn paste_menu(r: &egui::Response, s: &mut String) {
     });
 }
 
+/// Whether a task's `Done(msg)` text is a substantive reply worth showing in the
+/// persistent Reply Card (as opposed to a short local command ack like "Opening Firefox").
+fn is_card_worthy_done(m: &str) -> bool {
+    let t = m.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("done") || t.eq_ignore_ascii_case("stopped") {
+        return false;
+    }
+    let low = t.to_lowercase();
+    let trivial_exact = [
+        "copied", "pasted", "copied output", "updated output", "hid output",
+        "reset output style", "audio replies on", "audio replies off (text only)",
+        "muted audio replies", "turned audio replies on",
+        "muted", "unmuted", "screen locked", "stopped",
+    ];
+    if trivial_exact.contains(&low.as_str()) {
+        return false;
+    }
+    let mechanical_prefix = [
+        "opening ", "closing ", "minimizing ", "maximizing ", "switching ",
+        "volume ", "brightness ", "pressing ", "scrolling ", "typing ",
+        "clicking ", "muted ", "unmuted ",
+    ];
+    if mechanical_prefix.iter().any(|p| low.starts_with(p)) && t.len() < 48 {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod voice_tests {
     use super::*;
@@ -3618,5 +3849,15 @@ mod voice_tests {
         assert_eq!(heard_with_mode("click the second one", 0.85, false, false, VoiceMode::WakeWord, true).as_deref(), Some("click the second one"));
         // PushToTalk accepts short explicit utterances
         assert_eq!(heard_with_mode("summarize", 0.75, false, false, VoiceMode::PushToTalk, false).as_deref(), Some("summarize"));
+    }
+
+    #[test]
+    fn filters_trivial_done_from_reply_card() {
+        assert!(!is_card_worthy_done("Done"));
+        assert!(!is_card_worthy_done("Updated output"));
+        assert!(!is_card_worthy_done("Audio replies off (text only)"));
+        assert!(!is_card_worthy_done("Opening Firefox"));
+        assert!(is_card_worthy_done("The Eiffel Tower is 330 meters tall."));
+        assert!(is_card_worthy_done("I drew the house in Paint and saved it to Desktop."));
     }
 }

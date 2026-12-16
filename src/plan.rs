@@ -74,6 +74,23 @@ pub struct Action {
     /// polyline points [[x1,y1],[x2,y2],...] for fast continuous drawing strokes
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<[f64; 2]>>,
+    /// styling fields for the "output" action (Glide controlling its own on-screen reply card)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mono: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<bool>,
 }
 
 impl Action {
@@ -117,6 +134,7 @@ impl Action {
             "forget" => format!("forget \"{}\"", clip(self.fact.as_deref().or(self.text.as_deref()).unwrap_or(""), 40)),
             "remind" | "timer" => format!("remind in {}s: {}", self.in_secs.unwrap_or(60), clip(self.text.as_deref().unwrap_or("Timer"), 30)),
             "watch" => format!("watch \"{}\"", clip(self.expect.as_deref().or(self.window.as_deref()).unwrap_or("window"), 35)),
+            "output" => format!("update output {}", self.op.as_deref().unwrap_or("style")).trim().to_string(),
             other => format!("{other} {}", at()),
         }
     }
@@ -705,5 +723,15 @@ mod tests {
         assert_eq!(p.actions[3].fact.as_deref(), Some("prefers dark mode"));
         assert_eq!(p.actions[4].in_secs, Some(120));
         assert_eq!(p.actions[5].say.as_deref(), Some("Build finished"));
+
+        let t2 = r#"{"say":null,"plan":[{"do":"output","text":"Hello!","size":26,"color":"#22d3ee","bold":true,"pin":true},{"do":"stroke","points":[[10,20],[30,40],[50,20]]}],"done":true}"#;
+        let p2 = parse_plan(t2).unwrap();
+        assert_eq!(p2.actions.len(), 2);
+        assert_eq!(p2.actions[0].kind, "output");
+        assert_eq!(p2.actions[0].size, Some(26.0));
+        assert_eq!(p2.actions[0].color.as_deref(), Some("#22d3ee"));
+        assert_eq!(p2.actions[0].bold, Some(true));
+        assert_eq!(p2.actions[1].kind, "stroke");
+        assert_eq!(p2.actions[1].points.as_ref().map(|v| v.len()), Some(3));
     }
 }

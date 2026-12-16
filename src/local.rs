@@ -14,6 +14,21 @@ pub enum WinOp {
     Close,
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OutputPatch {
+    pub size_delta: f32,
+    pub size_abs: Option<f32>,
+    pub color: Option<[u8; 3]>,
+    pub bg: Option<[u8; 3]>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub mono: Option<bool>,
+    pub pin: Option<bool>,
+    pub hide: bool,
+    pub reset: bool,
+    pub copy: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Local {
     OpenApp(String),
@@ -51,6 +66,10 @@ pub enum Local {
     SaveRoutine(String),
     /// Instant local catch-me-up briefing.
     Briefing,
+    /// Style/control Glide's own on-screen reply card (size, color, bold, pin, hide, copy).
+    Output(OutputPatch),
+    /// Toggle optional spoken audio replies on or off.
+    SetAudio(bool),
     Stop,
 }
 
@@ -93,6 +112,18 @@ impl Local {
             Local::ListMemory => "Checking memory".into(),
             Local::SaveRoutine(n) => format!("Saved routine \"{n}\""),
             Local::Briefing => "Preparing your briefing".into(),
+            Local::Output(p) => {
+                if p.hide {
+                    "Hid output".into()
+                } else if p.copy {
+                    "Copied output".into()
+                } else if p.reset {
+                    "Reset output style".into()
+                } else {
+                    "Updated output".into()
+                }
+            }
+            Local::SetAudio(on) => if *on { "Audio replies on".into() } else { "Audio replies off (text only)".into() },
             Local::Stop => "Stopped".into(),
         }
     }
@@ -582,6 +613,23 @@ pub fn parse(utt: &str) -> Option<Local> {
     if matches!(t.as_str(), "what do you remember" | "what do you remember about me" | "show memory" | "list memory") {
         return Some(Local::ListMemory);
     }
+    // Optional spoken audio reply toggles
+    if matches!(
+        t.as_str(),
+        "mute voice" | "mute replies" | "turn off audio replies" | "turn off voice replies" | "no audio" | "text only" | "silent mode" | "be quiet" | "stop talking"
+    ) {
+        return Some(Local::SetAudio(false));
+    }
+    if matches!(
+        t.as_str(),
+        "unmute voice" | "unmute replies" | "turn on audio replies" | "turn on voice replies" | "speak replies" | "talk back"
+    ) {
+        return Some(Local::SetAudio(true));
+    }
+    // Instant local styling/control over Glide's on-screen reply card (0 ms, $0)
+    if let Some(patch) = parse_output_style(&t) {
+        return Some(Local::Output(patch));
+    }
     // remember / forget / save routine
     for p in ["remember that ", "remember "] {
         if let Some(rest) = t.strip_prefix(p) {
@@ -848,6 +896,117 @@ fn parse_reminder(t: &str) -> Option<Local> {
     None
 }
 
+/// Parse a color name or `#RRGGBB` hex into RGB.
+pub fn parse_color(s: &str) -> Option<[u8; 3]> {
+    let t = s.trim().to_lowercase();
+    if let Some(hex) = t.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some([r, g, b]);
+        }
+    }
+    Some(match t.as_str() {
+        "red" | "crimson" => [248, 113, 113],
+        "green" | "emerald" | "lime" => [74, 222, 128],
+        "blue" | "sky" => [96, 165, 250],
+        "cyan" | "aqua" | "teal" => [34, 211, 238],
+        "yellow" | "gold" | "amber" => [250, 204, 21],
+        "orange" => [251, 146, 60],
+        "purple" | "violet" | "lavender" => [167, 139, 250],
+        "pink" | "rose" | "magenta" => [244, 114, 182],
+        "white" => [255, 255, 255],
+        "black" | "dark" => [20, 22, 34],
+        "gray" | "grey" | "silver" => [180, 186, 204],
+        _ => return None,
+    })
+}
+
+/// Instant local parser for controlling Glide's on-screen output card:
+/// "make the text bigger", "make it cyan and bold", "hide reply", "pin output", "copy reply".
+fn parse_output_style(t: &str) -> Option<OutputPatch> {
+    if matches!(t, "hide reply" | "hide output" | "close reply" | "close output" | "dismiss reply" | "clear output" | "hide card") {
+        return Some(OutputPatch { hide: true, ..Default::default() });
+    }
+    if matches!(t, "copy reply" | "copy the reply" | "copy output" | "copy the output" | "copy answer" | "copy the answer") {
+        return Some(OutputPatch { copy: true, ..Default::default() });
+    }
+    if matches!(t, "pin reply" | "pin output" | "pin it" | "keep this on screen") {
+        return Some(OutputPatch { pin: Some(true), ..Default::default() });
+    }
+    if matches!(t, "unpin reply" | "unpin output" | "unpin it") {
+        return Some(OutputPatch { pin: Some(false), ..Default::default() });
+    }
+    if matches!(t, "reset style" | "reset text" | "normal text" | "default style" | "reset output style") {
+        return Some(OutputPatch { reset: true, ..Default::default() });
+    }
+    // Require clear styling intent so normal computer commands aren't hijacked
+    let style_cue = [
+        "make the text", "make text", "make it ", "make the reply", "make reply", "make output", "make the output",
+        "text bigger", "text smaller", "font bigger", "font smaller", "bigger text", "smaller text",
+        "increase font", "decrease font", "increase text", "decrease text", "change color", "change the color",
+        "add color", "text color", "bold text", "bold it", "make bold", "italicize", "monospace",
+    ]
+    .iter()
+    .any(|k| t.contains(k));
+    if !style_cue {
+        return None;
+    }
+    // If the user is asking to rewrite/edit content rather than just style it, let the AI handle it
+    if ["rewrite", "summarize", "translate", "add a ", "explain", "bullet", "shorter", "longer", "change it to say"].iter().any(|w| t.contains(w)) {
+        return None;
+    }
+    let mut p = OutputPatch::default();
+    let mut touched = false;
+    if t.contains("huge") || t.contains("giant") || t.contains("extra big") || t.contains("very big") {
+        p.size_abs = Some(28.0);
+        touched = true;
+    } else if t.contains("bigger") || t.contains("larger") || t.contains("increase") || t.contains("big") {
+        p.size_delta = 4.0;
+        touched = true;
+    } else if t.contains("tiny") {
+        p.size_abs = Some(12.0);
+        touched = true;
+    } else if t.contains("smaller") || t.contains("decrease") || t.contains("small") {
+        p.size_delta = -3.0;
+        touched = true;
+    }
+    if t.contains("unbold") || t.contains("not bold") {
+        p.bold = Some(false);
+        touched = true;
+    } else if t.contains("bold") {
+        p.bold = Some(true);
+        touched = true;
+    }
+    if t.contains("italic") {
+        p.italic = Some(true);
+        touched = true;
+    }
+    if t.contains("mono") || t.contains("code font") {
+        p.mono = Some(true);
+        touched = true;
+    }
+    // Match color word or hex
+    for w in t.split(|c: char| !c.is_alphanumeric() && c != '#') {
+        if let Some(rgb) = parse_color(w) {
+            if t.contains("background") || t.contains("bg") {
+                p.bg = Some(rgb);
+            } else {
+                p.color = Some(rgb);
+            }
+            touched = true;
+            break;
+        }
+    }
+    // Generic "add color" with no named color -> default crisp cyan accent
+    if !touched && t.contains("add color") {
+        p.color = Some([34, 211, 238]);
+        touched = true;
+    }
+    if touched { Some(p) } else { None }
+}
+
 /// Instant answers to greetings and thanks, so they never wait for a model.
 pub fn small_talk(goal: &str) -> Option<String> {
     let l: String = goal.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '\'').collect();
@@ -915,6 +1074,17 @@ mod tests {
         assert_eq!(parse("click the second one"), None);
         assert_eq!(parse("snap left"), Some(Local::Window { op: WinOp::SnapLeft, target: None }));
         assert_eq!(parse("save that as work mode"), Some(Local::SaveRoutine("work mode".into())));
+        assert_eq!(parse("turn off audio replies"), Some(Local::SetAudio(false)));
+        assert_eq!(parse("turn on audio replies"), Some(Local::SetAudio(true)));
+        match parse("make the text bigger and cyan and bold").unwrap() {
+            Local::Output(p) => {
+                assert!(p.size_delta > 0.0);
+                assert_eq!(p.color, Some([34, 211, 238]));
+                assert_eq!(p.bold, Some(true));
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(parse("rewrite that in bullet points and make it cyan"), None);
     }
 
     #[test]

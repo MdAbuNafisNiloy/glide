@@ -40,6 +40,112 @@ pub enum Ev {
     Ask(String),
     Done(String),
     Error(String),
+    /// Toggle optional spoken replies on/off from a command
+    AudioToggle(bool),
+}
+
+/// Persistent, live-stylable on-screen reply card that Glide & the user can
+/// resize, recolor, bold, pin, rewrite, copy, or dismiss at any time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplyState {
+    pub visible: bool,
+    pub title: String,
+    pub text: String,
+    pub font_size: f32,
+    pub color: Option<[u8; 3]>,
+    pub bg: Option<[u8; 3]>,
+    pub bold: bool,
+    pub italic: bool,
+    pub mono: bool,
+    pub pinned: bool,
+    pub rev: u64,
+}
+
+impl Default for ReplyState {
+    fn default() -> Self {
+        ReplyState {
+            visible: false,
+            title: String::new(),
+            text: String::new(),
+            font_size: 15.0,
+            color: None,
+            bg: None,
+            bold: false,
+            italic: false,
+            mono: false,
+            pinned: false,
+            rev: 0,
+        }
+    }
+}
+
+impl ReplyState {
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        let t = text.into();
+        if !t.trim().is_empty() {
+            self.text = t;
+            self.visible = true;
+            self.rev += 1;
+        }
+    }
+
+    pub fn append_inline(&mut self, piece: &str) {
+        let t = piece.trim();
+        if t.is_empty() {
+            return;
+        }
+        if !self.text.is_empty() && !self.text.ends_with([' ', '\n']) {
+            self.text.push(' ');
+        }
+        self.text.push_str(t);
+        self.visible = true;
+        self.rev += 1;
+    }
+
+    pub fn apply_patch(&mut self, p: &crate::local::OutputPatch) {
+        self.rev += 1;
+        if p.hide {
+            self.visible = false;
+            self.pinned = false;
+            return;
+        }
+        if p.reset {
+            self.font_size = 15.0;
+            self.color = None;
+            self.bg = None;
+            self.bold = false;
+            self.italic = false;
+            self.mono = false;
+            self.visible = !self.text.is_empty();
+            return;
+        }
+        if let Some(sz) = p.size_abs {
+            self.font_size = sz.clamp(11.0, 42.0);
+        } else if p.size_delta.abs() > 0.01 {
+            self.font_size = (self.font_size + p.size_delta).clamp(11.0, 42.0);
+        }
+        if let Some(c) = p.color {
+            self.color = Some(c);
+        }
+        if let Some(b) = p.bg {
+            self.bg = Some(b);
+        }
+        if let Some(b) = p.bold {
+            self.bold = b;
+        }
+        if let Some(it) = p.italic {
+            self.italic = it;
+        }
+        if let Some(m) = p.mono {
+            self.mono = m;
+        }
+        if let Some(pin) = p.pin {
+            self.pinned = pin;
+        }
+        if !self.text.is_empty() {
+            self.visible = true;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -94,6 +200,8 @@ pub struct Shared {
     pub target_window: Mutex<Option<Win>>,
     /// the task came from the microphone (it may be speech that wasn't meant for Glide)
     pub from_voice: AtomicBool,
+    /// persistent on-screen reply card (styled/updated by both user and Glide)
+    pub reply: Mutex<ReplyState>,
 }
 
 /// Result of a voice task that turned out not to be meant for Glide.
@@ -160,10 +268,11 @@ Actions (coords use the element/image space; numbered tags [id] in screenshots m
 {"do":"window","op":"minimize|maximize|snap_left|snap_right|close","window":"optional"}
 {"do":"read"}  {"do":"clipboard","op":"read|write","text":"..."}  {"do":"shell","cmd":"..."}
 {"do":"remember","fact":"..."}  {"do":"remind","in_secs":300,"text":"..."}  {"do":"watch","window":"title","expect":"done","say":"Finished!"}
+{"do":"output","text":"...","title":"...","size":22,"color":"#22d3ee","bg":"#14182e","bold":true,"italic":false,"mono":false,"pin":true,"op":"show|append|hide|reset"}
 {"do":"note","text":"Click here","x":1,"y":2}  {"do":"wait","ms":300}  {"do":"look"}
 Put "expect":"<what should be visible>" ONLY on app/page transitions (like open or submit), NOT between burst clicks/drags/strokes.
 Add "risky":"<why>" only for paying, buying, deleting or sending a message.
-Rules: Plan up to 40 burst steps in one reply! For drawing tasks, open the drawing app first (done:false), then on the next turn draw the WHOLE picture in one burst using multiple "stroke" actions. Never set done:true until EVERY part of the user's request is actually complete. Prefer read/clipboard/open/URLs/shortcuts/window over menus. Never type passwords or touch lock screens."#;
+Rules: Plan up to 40 burst steps in one reply! Use "output" to display/reformat/resize/recolor your own on-screen reply card whenever the user asks to style or modify your reply. For drawing tasks, open the drawing app first (done:false), then on the next turn draw the WHOLE picture in one burst using multiple "stroke" actions. Never set done:true until EVERY part of the user's request is actually complete. Prefer read/clipboard/open/URLs/shortcuts/window over menus. Never type passwords or touch lock screens."#;
 
 pub fn system_prompt(s: &Settings) -> String {
     let os = if cfg!(windows) { "Windows" } else { "Linux" };
@@ -368,9 +477,11 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
     }
 
     // 3) Parallel speculative observation + Decision Router
+    // Skip the ~700 ms router call when the request is obviously a computer-use or output-styling action!
     let voice = cx.sh.from_voice.load(Ordering::SeqCst);
+    let obvious_action = is_obvious_computer_task(&tail_goal);
     let mut pre_obs: Option<Obs> = None;
-    if decision::enabled(&cx.s) && cx.s.use_router && (voice || looks_like_question(&tail_goal)) && remaining_idx == 0 {
+    if decision::enabled(&cx.s) && cx.s.use_router && !obvious_action && (voice || looks_like_question(&tail_goal)) && remaining_idx == 0 {
         // Speculatively read a11y tree on a background thread while the router runs!
         let s_obs = cx.s.clone();
         let obs_handle = std::thread::spawn(move || observe_fast_settings(&s_obs));
@@ -403,6 +514,19 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
     }
 
     agent_loop(cx, &tail_goal, &already, pre_obs)
+}
+
+fn is_obvious_computer_task(g: &str) -> bool {
+    let l = local::clean(g);
+    let first = l.split_whitespace().next().unwrap_or("");
+    let action_verb = matches!(
+        first,
+        "open" | "launch" | "start" | "draw" | "click" | "type" | "write" | "send" | "reply" | "compose"
+            | "scroll" | "close" | "move" | "drag" | "create" | "make" | "edit" | "fill" | "download"
+            | "install" | "find" | "show" | "switch" | "play" | "search" | "select" | "copy" | "paste"
+            | "save" | "delete" | "run" | "press" | "go" | "visit" | "navigate" | "rewrite" | "highlight"
+    );
+    action_verb && l.split_whitespace().count() >= 2
 }
 
 fn looks_like_question(g: &str) -> bool {
@@ -672,6 +796,22 @@ fn do_local(cx: &mut Ctx, l: &Local) -> Result<LocalOut> {
             Err(e) => Ok(LocalOut::Spoken(e)),
         },
         Local::Briefing => Ok(LocalOut::Spoken(crate::proactive::briefing())),
+        Local::Output(patch) => {
+            if patch.copy {
+                let txt = cx.sh.reply.lock().unwrap().text.clone();
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(txt);
+                }
+                return Ok(LocalOut::Done("Copied output".into()));
+            }
+            cx.sh.reply.lock().unwrap().apply_patch(patch);
+            (cx.notify)();
+            Ok(LocalOut::Done(l.describe()))
+        }
+        Local::SetAudio(on) => {
+            cx.emit(Ev::AudioToggle(*on));
+            Ok(LocalOut::Done(l.describe()))
+        }
         Local::Stop => Ok(LocalOut::Done("Stopped".into())),
     }
 }
@@ -723,9 +863,32 @@ fn wait_new_window(cx: &Ctx, before: Option<u64>) {
     }
 }
 
+fn is_canvas_app(w: Option<&Win>) -> bool {
+    let Some(w) = w else { return false };
+    let t = format!("{} {}", w.app.to_lowercase(), w.title.to_lowercase());
+    ["gimp", "krita", "inkscape", "kolourpaint", "drawing", "pinta", "mspaint", "paint", "mypaint", "blender", "figma", "tuxpaint", "excalidraw"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
 /// Fast a11y-only observation (no screen pixel capture!).
 fn observe_fast(cx: &Ctx) -> Obs {
     observe_fast_settings(&cx.s)
+}
+
+/// Parallel a11y + pixel capture when we already know a screenshot is needed (e.g. drawing/canvas apps).
+fn observe_with_frame_parallel(cx: &Ctx) -> Obs {
+    let s = cx.s.clone();
+    let a11y_h = std::thread::spawn(move || observe_fast_settings(&s));
+    screen::HIDE_OVERLAY.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(8));
+    let frame = screen::capture().ok();
+    screen::HIDE_OVERLAY.store(false, Ordering::SeqCst);
+    let tiles = frame.as_ref().map(screen::tiles);
+    let mut obs = a11y_h.join().unwrap_or_else(|_| observe_fast(cx));
+    obs.frame = frame;
+    obs.tiles = tiles;
+    obs
 }
 
 fn observe_fast_settings(s: &Settings) -> Obs {
@@ -861,9 +1024,14 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
             return Ok("Stopped".into());
         }
 
-        // ---- observe (a11y FIRST; pixel capture LAZY only when truly needed!)
+        // ---- observe (a11y FIRST; parallel pixels on canvas apps or when force_image is set!)
         cx.emit(Ev::Status("Looking".into()));
-        let mut probe = pre_obs.take().unwrap_or_else(|| observe_fast(cx));
+        let active_now = wm::active().filter(|w| w.pid != wm::own_pid());
+        let mut probe = if pre_obs.is_none() && (force_image || !cx.s.screenshot_only_when_needed || is_canvas_app(active_now.as_ref())) {
+            observe_with_frame_parallel(cx)
+        } else {
+            pre_obs.take().unwrap_or_else(|| observe_fast(cx))
+        };
         let thin = probe.elems.iter().filter(|e| !e.name.trim().is_empty()).count() < 3;
         let want_image = force_image || thin || !cx.s.screenshot_only_when_needed;
         let mut image = None;
@@ -906,6 +1074,17 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
 
         // ---- ask the planner model
         let mut user = format!("Task: {goal}\n");
+        {
+            let rep = cx.sh.reply.lock().unwrap();
+            if rep.visible && !rep.text.trim().is_empty() {
+                user.push_str(&format!(
+                    "Current on-screen Glide output card (size={:.0}px, bold={}): \"{}\"\n",
+                    rep.font_size,
+                    rep.bold,
+                    plan::clip(&rep.text, 220)
+                ));
+            }
+        }
         if !recent.is_empty() {
             user.push_str(&format!("Recent session context:\n{}\n", recent.join("\n")));
         }
@@ -955,9 +1134,9 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
         let mut current = probe;
         let mut stale = false;
 
-        // run actions as they arrive
+        // run actions as they arrive (15 ms poll for ultra-snappy streaming bursts)
         loop {
-            let msg = match srx.recv_timeout(Duration::from_millis(80)) {
+            let msg = match srx.recv_timeout(Duration::from_millis(15)) {
                 Ok(m) => m,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if cx.stopped() {
@@ -1770,6 +1949,73 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             let say = a.say.clone().or(a.text.clone()).unwrap_or_else(|| "Your watched task finished.".into());
             crate::proactive::add_watcher(win, exp, say);
             result = "watcher started".into();
+            needs_settle = false;
+        }
+        "output" => {
+            let op = a.op.as_deref().unwrap_or("show").to_lowercase();
+            let mut rep = cx.sh.reply.lock().unwrap();
+            match op.as_str() {
+                "hide" | "close" | "clear" => {
+                    rep.visible = false;
+                    rep.pinned = false;
+                    if op == "clear" {
+                        rep.text.clear();
+                    }
+                }
+                "reset" => {
+                    rep.font_size = 15.0;
+                    rep.color = None;
+                    rep.bg = None;
+                    rep.bold = false;
+                    rep.italic = false;
+                    rep.mono = false;
+                }
+                "bigger" => rep.font_size = (rep.font_size + 4.0).clamp(11.0, 42.0),
+                "smaller" => rep.font_size = (rep.font_size - 3.0).clamp(11.0, 42.0),
+                "append" => {
+                    if let Some(t) = &a.text {
+                        if !rep.text.is_empty() {
+                            rep.text.push('\n');
+                        }
+                        rep.text.push_str(t);
+                    }
+                    rep.visible = true;
+                }
+                _ => {
+                    if let Some(t) = &a.text {
+                        rep.text = t.clone();
+                    }
+                    rep.visible = true;
+                }
+            }
+            if let Some(title) = &a.title {
+                rep.title = title.clone();
+            }
+            if let Some(sz) = a.size {
+                rep.font_size = sz.clamp(11.0, 42.0);
+            }
+            if let Some(c) = a.color.as_deref().and_then(local::parse_color) {
+                rep.color = Some(c);
+            }
+            if let Some(b) = a.bg.as_deref().and_then(local::parse_color) {
+                rep.bg = Some(b);
+            }
+            if let Some(b) = a.bold {
+                rep.bold = b;
+            }
+            if let Some(it) = a.italic {
+                rep.italic = it;
+            }
+            if let Some(m) = a.mono {
+                rep.mono = m;
+            }
+            if let Some(pin) = a.pin {
+                rep.pinned = pin;
+            }
+            rep.rev += 1;
+            drop(rep);
+            (cx.notify)();
+            result = "updated output card".into();
             needs_settle = false;
         }
         "wait" => {
