@@ -62,7 +62,7 @@ maintainer = "Glide contributors <https://github.com/MdAbuNafisNiloy/glide>"
 copyright = "2026, Glide contributors"
 section = "utils"
 priority = "optional"
-depends = "$auto"
+depends = "$auto, libxkbcommon-x11-0, libgl1, libegl1"
 recommends = "speech-dispatcher, at-spi2-core"
 extended-description = """\
 Glide is a small, fast assistant that uses your computer for you. Talk or \

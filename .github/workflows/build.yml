@@ -19,7 +19,7 @@ jobs:
     # built on the older Ubuntu so the .deb also runs on Linux Mint 21 / Ubuntu 22.04
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: System libraries
         run: |
           sudo apt-get update
@@ -45,6 +45,10 @@ jobs:
         with:
           name: glide-linux
           path: dist/*.deb
+      - name: Install the .deb and check it starts
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          glide version
       - name: Screenshots
         continue-on-error: true
         run: |
@@ -58,7 +62,7 @@ jobs:
           display -window root /tmp/bg.png &
           sleep 1
           for v in idle command activity settings; do
-            GLIDE_DEMO=$v ./target/release/glide &
+            GLIDE_DEMO=$v glide &
             pid=$!
             sleep 6
             import -window root "shots/$v.png"
@@ -76,7 +80,7 @@ jobs:
     name: Windows (.exe)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
