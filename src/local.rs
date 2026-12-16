@@ -253,3 +253,33 @@ mod tests {
         assert_eq!(b.as_deref(), Some("search for cats"));
     }
 }
+
+/// Instant answers to greetings and thanks, so they never wait for a model.
+pub fn small_talk(goal: &str) -> Option<String> {
+    let l: String = goal.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '\'').collect();
+    let l = l.trim().trim_start_matches("hey glide").trim_start_matches("ok glide").trim_start_matches("glide").trim();
+    let l = l.trim_end_matches(" glide").trim();
+    let r = match l {
+        "" | "hello" | "hi" | "hey" | "hello there" | "hi there" | "hey there" | "yo" => "Hi! What can I do for you?",
+        "good morning" => "Good morning! What can I do for you?",
+        "good afternoon" => "Good afternoon! What do you need?",
+        "good evening" => "Good evening! What do you need?",
+        "thanks" | "thank you" | "thanks a lot" | "thank you so much" | "cheers" => "Anytime.",
+        "how are you" | "how are you doing" | "how's it going" | "hows it going" => "All systems running. What can I do for you?",
+        "who are you" | "what are you" | "what's your name" | "whats your name" => "I'm Glide. I can open apps, browse, click and type for you. Just say what you need.",
+        "what can you do" | "what can you do for me" | "help" => "I can open apps and sites, search, click, type, fill forms and answer questions. Try: open YouTube and play lo-fi music.",
+        "are you there" | "you there" | "are you listening" => "I'm here. Go ahead.",
+        _ => return None,
+    };
+    Some(r.to_string())
+}
+
+#[cfg(test)]
+mod small_talk_tests {
+    #[test]
+    fn greets() {
+        assert!(super::small_talk("Hello").is_some());
+        assert!(super::small_talk("hey glide, how are you?").is_some());
+        assert!(super::small_talk("open firefox").is_none());
+    }
+}

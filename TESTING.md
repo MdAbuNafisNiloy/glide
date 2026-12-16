@@ -1,5 +1,15 @@
 # What was and wasn't tested
 
+## 0.5.1
+- Checked on the developer's own desktop with the installed 0.5.0. Through the
+  command line, "hello" got a reply, "open the system settings" opened it, and
+  "open the text editor and write hello world" typed it in about 10 s.
+- The app was also run with a scripted microphone, and a spoken task ran end
+  to end.
+- Found: the voice filter dropped "hello" and other sentences, and nothing was
+  said for quick tasks. Both are fixed in 0.5.1. The fixes are only checked by
+  CI, not yet on a desktop.
+
 ## 0.5.0
 - Built and unit-tested by GitHub Actions only (nothing compiled locally).
 - Not yet tried on a real desktop, so these are untested:

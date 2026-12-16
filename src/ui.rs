@@ -534,6 +534,10 @@ pub struct GlideApp {
     said_recent: std::collections::VecDeque<(Instant, String)>,
     /// a short "didn't catch that" hint in the pill
     heard_hint: Option<(String, Instant)>,
+    /// the next task comes from the microphone
+    voice_next: bool,
+    /// the first step of this task was said out loud (so you hear it started)
+    first_step_said: bool,
     dl: Arc<Mutex<models::Progress>>,
     dl_running: bool,
     models_cache: std::collections::HashMap<String, Vec<String>>,
@@ -589,7 +593,7 @@ impl GlideApp {
         if s.tts_engine == TtsEngine::Piper && !models::piper_exe().exists() {
             s.tts_engine = TtsEngine::System;
         }
-        crate::cursor::set_enabled(!s.real_mouse);
+        crate::cursor::set_enabled(true);
         PAUSE_ON_USER.store(s.pause_on_user, Ordering::Relaxed);
         let ks = KeyStore::load();
         {
@@ -629,6 +633,8 @@ impl GlideApp {
             last_tts_end: Instant::now(),
             said_recent: std::collections::VecDeque::new(),
             heard_hint: None,
+            voice_next: false,
+            first_step_said: false,
             dl: Arc::new(Mutex::new(models::Progress::default())),
             dl_running: false,
             models_cache: Default::default(),
@@ -637,7 +643,7 @@ impl GlideApp {
             hotkeys: None,
             hotkey_id: None,
             hotkey_err: None,
-            overlay_on: !s.real_mouse,
+            overlay_on: true,
             queue: Default::default(),
             now_doing: String::new(),
             focus_input: false,
@@ -911,6 +917,8 @@ impl GlideApp {
     fn start_task(&mut self, text: String) {
         self.task_started = Some(Instant::now());
         self.spoke_this_task = false;
+        self.sh.from_voice.store(self.voice_next, Ordering::SeqCst);
+        self.first_step_said = false;
         *self.sh.target_window.lock().unwrap() = LAST_FOREIGN.lock().unwrap().clone();
         let mut s = self.s.clone();
         s.prices = self.s.prices.clone();
@@ -982,7 +990,9 @@ impl GlideApp {
                     self.now_doing = format!("{p}…");
                     self.lines.push(Line::Step(p.clone()));
                     // say it out loud if nothing else is being said
-                    if self.s.speak_replies && self.s.speak_progress && !self.tts.speaking.load(Ordering::Relaxed) && self.last_progress_said.elapsed() > Duration::from_millis(900) && self.sh.pending_ok.lock().unwrap().is_none() {
+                    let first = !self.first_step_said;
+                    self.first_step_said = true;
+                    if self.s.speak_replies && (self.s.speak_progress || first) && !self.tts.speaking.load(Ordering::Relaxed) && self.last_progress_said.elapsed() > Duration::from_millis(900) && self.sh.pending_ok.lock().unwrap().is_none() {
                         self.say_out(&p.clone());
                         self.last_progress_said = Instant::now();
                     }
@@ -996,6 +1006,17 @@ impl GlideApp {
                     self.lines.push(Line::Glide(q.clone()));
                     self.status = "Waiting for you".into();
                     self.speak(&q);
+                }
+                Ev::Done(m) if m == agent::IGNORED => {
+                    // speech that wasn't for Glide: forget it quietly
+                    self.status = "Ready".into();
+                    if let Some(i) = self.lines.iter().rposition(|l| matches!(l, Line::You(_))) {
+                        if let Line::You(t) = self.lines.remove(i) {
+                            self.heard_hint = Some((t, Instant::now()));
+                        }
+                    }
+                    self.now_doing.clear();
+                    self.next_in_queue();
                 }
                 Ev::Done(m) => {
                     self.status = "Ready".into();
@@ -1012,8 +1033,8 @@ impl GlideApp {
                         self.lines.push(Line::Step("Stopped".into()));
                     }
                     self.done_at = Some((Instant::now(), if m == "Done" { "Done".to_string() } else { m.clone() }));
-                    let same = m.eq_ignore_ascii_case(&self.last_progress);
-                    if (m == "Done" || !self.spoke_this_task) && m != "Stopped" && !same {
+                    let same = self.said_recent.iter().any(|(w, t)| w.elapsed() < Duration::from_secs(15) && t.trim_end_matches('.').eq_ignore_ascii_case(m.trim_end_matches('.')));
+                    if m != "Stopped" && !same {
                         let m2 = if m == "Done" { "Done.".to_string() } else { m };
                         self.speak(&m2);
                     }
@@ -1107,7 +1128,11 @@ impl GlideApp {
             let pending = self.sh.pending_ok.lock().unwrap().is_some();
             let busy = self.sh.busy.load(Ordering::SeqCst);
             match heard(&f, conf, pending, busy) {
-                Some(text) => self.submit(text),
+                Some(text) => {
+                    self.voice_next = true;
+                    self.submit(text);
+                    self.voice_next = false;
+                }
                 None => {
                     crate::log::info(&format!("dropped (not a request, conf {conf:.2}): {f}"));
                     self.heard_hint = Some((f, Instant::now()));
@@ -2553,6 +2578,9 @@ fn heard(text: &str, conf: f32, pending: bool, busy: bool) -> Option<String> {
     if ["stop", "stop it", "cancel", "never mind", "nevermind", "abort", "quit it", "stop stop"].contains(&l.as_str()) {
         return Some(l);
     }
+    if !busy && crate::local::small_talk(&l).is_some() && conf >= 0.5 {
+        return Some(orig);
+    }
     if words.len() < 2 || words.iter().all(|w| FILLER.contains(w)) {
         return None;
     }
@@ -2576,6 +2604,10 @@ fn heard(text: &str, conf: f32, pending: bool, busy: bool) -> Option<String> {
         return None;
     }
     if verb || ask {
+        return Some(orig);
+    }
+    // any other clear sentence: the decision model tells a request from background talk
+    if words.len() >= 3 && conf >= 0.8 {
         return Some(orig);
     }
     None
@@ -3227,9 +3259,14 @@ mod voice_tests {
     use super::*;
     #[test]
     fn drops_junk_and_echo() {
-        for j in ["them", "but", "nope", "lisa", "parameter", "watching", "hello", "uh huh", "the us ml cause the xml invoke name eagles phil", "you're an asshole he says hello so i have nothing specific to do yet"] {
+        for j in ["them", "but", "nope", "lisa", "parameter", "watching", "uh huh"] {
             assert!(heard(j, 0.9, false, false).is_none(), "{j}");
         }
+        // greetings get an answer
+        assert!(heard("hello", 0.9, false, false).is_some());
+        assert!(heard("good morning", 0.8, false, false).is_some());
+        // longer unclear sentences go to the decision model, which drops background talk
+        assert!(heard("the us ml cause the xml invoke name eagles phil", 0.6, false, false).is_none());
         assert!(heard("open firefox", 0.95, false, false).is_some());
         assert!(heard("can you check my email", 0.9, false, false).is_some());
         assert!(heard("hey glide play some music", 0.9, false, false).is_some());

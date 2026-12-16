@@ -79,7 +79,12 @@ pub struct Shared {
     pub overlay: Mutex<Overlay>,
     pub recent: Mutex<Vec<(Instant, String, String)>>,
     pub target_window: Mutex<Option<Win>>,
+    /// the task came from the microphone (it may be speech that wasn't meant for Glide)
+    pub from_voice: AtomicBool,
 }
+
+/// Result of a voice task that turned out not to be meant for Glide.
+pub const IGNORED: &str = "__not_for_glide__";
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -180,7 +185,7 @@ pub fn spawn(s: Settings, sh: Arc<Shared>, tx: Sender<Ev>, notify: Notify, goal:
         }
         let (outcome, ev) = match result {
             Ok(msg) => {
-                let m = plan::clean_text(&msg);
+                let m = if msg == IGNORED { msg.clone() } else { plan::clean_text(&msg) };
                 let m = if m.is_empty() { "Done".to_string() } else { m };
                 (m.clone(), Ev::Done(m))
             }
@@ -225,6 +230,12 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
         }
     }
 
+    // 0) small talk gets an instant answer
+    if let Some(r) = local::small_talk(goal) {
+        cx.emit(Ev::Say(r.clone()));
+        return Ok(r);
+    }
+
     // 1) local fast path, including the first clause of "X and then Y"
     let (first, rest) = local::split_first(goal);
     let mut already = String::new();
@@ -255,17 +266,23 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
     }
 
     // 2) route: plain question, or work on the computer?
-    if decision::enabled(&cx.s) && cx.s.use_router && looks_like_question(goal) {
-        let qs = [Q::pick(
-            "route",
-            "Does the user's request need operating apps on the computer or looking at the screen, or is it a general question answerable from knowledge alone?",
-            vec![
-                ("computer".into(), "needs clicking, typing, opening apps/sites, or seeing what is on the screen".into()),
-                ("knowledge".into(), "a general question (facts, how-to, math, writing) with no need to see or touch the computer".into()),
-            ],
-        )];
+    let voice = cx.sh.from_voice.load(Ordering::SeqCst);
+    if decision::enabled(&cx.s) && cx.s.use_router && (voice || looks_like_question(goal)) {
+        let mut choices = vec![
+            ("computer".into(), "needs clicking, typing, opening apps/sites, or seeing what is on the screen".into()),
+            ("knowledge".into(), "small talk, or a general question (facts, how-to, math, writing) with no need to see or touch the computer".into()),
+        ];
+        if voice {
+            choices.push(("ignore".into(), "not said to an assistant: background TV or video, talking to someone else, or speech-recognition garbage that makes no sense".into()));
+        }
+        let what = if voice { "This was heard by the microphone of a voice assistant that operates this computer. What is it?" } else { "Does the user's request need operating apps on the computer or looking at the screen, or is it a general question answerable from knowledge alone?" };
+        let qs = [Q::pick("route", what, choices)];
         if let Ok(a) = decision::decide(&cx.s, goal, None, &qs) {
-            if a[0].pick == "knowledge" && a[0].confidence > 0.75 {
+            if a[0].pick == "ignore" && a[0].confidence > 0.6 {
+                crate::log::info(&format!("not for Glide: {goal}"));
+                return Ok(IGNORED.into());
+            }
+            if a[0].pick == "knowledge" && a[0].confidence > 0.7 {
                 return answer_only(cx, goal);
             }
         }
@@ -281,7 +298,7 @@ fn looks_like_question(g: &str) -> bool {
 
 fn answer_only(cx: &mut Ctx, goal: &str) -> Result<String> {
     cx.emit(Ev::Status("Thinking".into()));
-    let sys = format!("You are Glide, a voice assistant. Answer in at most 3 short sentences, plain words, no markdown.{}", if cx.s.custom_instructions.trim().is_empty() { String::new() } else { format!("\nUser's instructions: {}", cx.s.custom_instructions.trim()) });
+    let sys = format!("You are Glide, a quick, friendly voice assistant that can also operate this computer. Answer in at most 2 short sentences, plain words, no markdown.{}", if cx.s.custom_instructions.trim().is_empty() { String::new() } else { format!("\nUser's instructions: {}", cx.s.custom_instructions.trim()) });
     let mut said = String::new();
     let r = providers::chat(&cx.s, &cx.s.main, &[Msg::system(sys), Msg::user(goal)], 300, false, &cx.sh.stop, &mut |d| said.push_str(d))?;
     crate::usage::record(false, r.usage);

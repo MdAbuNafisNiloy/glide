@@ -53,6 +53,17 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.5.1
+
+- **It answers you.** "Hello", "thanks" and "what can you do" get an instant
+  spoken reply. Every task says its first step out loud straight away and
+  speaks its final answer.
+- **It acts on what you say.** Sentences are no longer thrown away for not
+  starting with a command word. The decision model checks each one and only
+  ignores speech that wasn't meant for Glide (TV, someone else, garbled audio).
+- **Glide's own pointer is back,** redesigned as a violet arrow with a "Glide"
+  name tag. It glides to every spot Glide clicks.
+
 ## What's new in 0.5
 
 - **The island.** Glide now sits as a small black pill at the top of the screen.
@@ -110,16 +121,16 @@ Get the latest files from **[Releases](https://github.com/MdAbuNafisNiloy/glide/
 **Linux Mint / Ubuntu / Debian (x64)**
 
 ```bash
-sudo apt install ./glide_0.5.0-1_amd64.deb
+sudo apt install ./glide_0.5.1-1_amd64.deb
 ```
 
 Then open **Glide** from the menu, or run `glide`.
 
 **Windows 10 / 11 (x64)**
 
-- **Installer:** run `Glide-Setup-0.5.0-x64.exe`. It doesn't need admin rights,
+- **Installer:** run `Glide-Setup-0.5.1-x64.exe`. It doesn't need admin rights,
   and it can start Glide when you sign in.
-- **Portable:** unzip `Glide-0.5.0-windows-x64-portable.zip` anywhere and run `glide.exe`.
+- **Portable:** unzip `Glide-0.5.1-windows-x64-portable.zip` anywhere and run `glide.exe`.
 
 The builds aren't code-signed yet, so Windows SmartScreen may warn you. Choose
 *More info → Run anyway*.

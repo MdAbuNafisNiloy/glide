@@ -1,4 +1,4 @@
-//! Glide's own on-screen pointer: a small blue arrow that glides to where the
+//! Glide's own on-screen pointer: a violet arrow with a "Glide" name tag that glides to where the
 //! agent is about to act. It is a tiny shaped window (no full-screen overlay,
 //! no transparency needed), so it never covers or darkens the screen and
 //! clicks pass straight through it.
@@ -18,11 +18,21 @@ fn now_ms() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Arrow outline (outer, white) and fill (inner, blue), tip at (0,0).
-const OUTER: [(i32, i32); 7] = [(0, 0), (0, 22), (6, 17), (10, 26), (14, 24), (10, 16), (17, 16)];
-const INNER: [(i32, i32); 7] = [(2, 4), (2, 18), (6, 14), (10, 22), (12, 21), (8, 14), (13, 14)];
-pub const W: i32 = 18;
-pub const H: i32 = 27;
+/// Arrow outline (outer, white) and fill (inner, violet), tip at (0,0).
+const OUTER: [(i32, i32); 7] = [(0, 0), (0, 25), (7, 19), (11, 29), (16, 27), (12, 18), (20, 18)];
+const INNER: [(i32, i32); 7] = [(2, 5), (2, 20), (7, 15), (11, 25), (13, 24), (9, 15), (15, 15)];
+/// The name tag next to the arrow: outer (white rim) and inner (violet) boxes.
+const TAG: (i32, i32, i32, i32) = (16, 22, 56, 19);
+pub const W: i32 = 74;
+pub const H: i32 = 43;
+const VIOLET: u32 = 0x7C5CFF;
+
+/// A box with its corners cut, as a polygon (for shapes and regions).
+fn tag_poly(grow: i32) -> Vec<(i32, i32)> {
+    let (x, y, w, h) = (TAG.0 - grow, TAG.1 - grow, TAG.2 + 2 * grow, TAG.3 + 2 * grow);
+    let c = 5;
+    vec![(x + c, y), (x + w - c, y), (x + w, y + c), (x + w, y + h - c), (x + w - c, y + h), (x + c, y + h), (x, y + h - c), (x, y + c)]
+}
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
@@ -134,14 +144,35 @@ mod platform {
         )?;
         c.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"Glide pointer")?;
         let rects = |poly: &[(i32, i32)]| -> Vec<Rectangle> { scanlines(poly).into_iter().map(|(x, y, w)| Rectangle { x: x as i16, y: y as i16, width: w as u16, height: 1 }).collect() };
-        c.shape_rectangles(SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, win, 0, 0, &rects(&OUTER))?;
+        let mut bound = rects(&OUTER);
+        bound.extend(rects(&tag_poly(1)));
+        c.shape_rectangles(SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, win, 0, 0, &bound)?;
         // clicks go through
         c.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &[])?;
         let gc = c.generate_id()?;
-        c.create_gc(gc, win, &CreateGCAux::new().foreground(0x4A7DFF))?;
-        let inner: Vec<Point> = INNER.iter().map(|&(x, y)| Point { x: x as i16, y: y as i16 }).collect();
+        c.create_gc(gc, win, &CreateGCAux::new().foreground(VIOLET))?;
+        // a bold sans font for the name tag, or the always-present "fixed"
+        let font = c.generate_id()?;
+        let mut have_font = false;
+        for name in ["-*-dejavu sans-bold-r-normal--11-*-*-*-*-*-iso10646-1", "-*-helvetica-bold-r-normal--12-*-*-*-*-*-*-*", "-*-*-bold-r-normal--12-*-*-*-*-*-*-*", "fixed"] {
+            if c.open_font(font, name.as_bytes())?.check().is_ok() {
+                have_font = true;
+                break;
+            }
+        }
+        let tgc = c.generate_id()?;
+        let mut aux = CreateGCAux::new().foreground(0xFFFFFF).background(VIOLET);
+        if have_font {
+            aux = aux.font(font);
+        }
+        c.create_gc(tgc, win, &aux)?;
+        let pts = |poly: &[(i32, i32)]| -> Vec<Point> { poly.iter().map(|&(x, y)| Point { x: x as i16, y: y as i16 }).collect() };
+        let inner = pts(&INNER);
+        let tag = pts(&tag_poly(0));
         let paint = |c: &x11rb::rust_connection::RustConnection| -> Result<()> {
             c.fill_poly(win, gc, PolyShape::NONCONVEX, CoordMode::ORIGIN, &inner)?;
+            c.fill_poly(win, gc, PolyShape::CONVEX, CoordMode::ORIGIN, &tag)?;
+            c.image_text8(win, tgc, (TAG.0 + 12) as i16, (TAG.1 + 14) as i16, b"Glide")?;
             Ok(())
         };
         let mut mapped = false;
@@ -196,13 +227,25 @@ mod platform {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
             let white = CreateSolidBrush(COLORREF(0x00FFFFFF));
-            let blue = CreateSolidBrush(COLORREF(0x00FF7D4A)); // BGR
+            let blue = CreateSolidBrush(COLORREF(0x00FF5C7C)); // BGR of the violet
             let rgn_all = CreatePolygonRgn(&OUTER.map(|(x, y)| POINT { x, y }), WINDING);
             let rgn_in = CreatePolygonRgn(&INNER.map(|(x, y)| POINT { x, y }), WINDING);
+            let tag_out: Vec<POINT> = tag_poly(1).into_iter().map(|(x, y)| POINT { x, y }).collect();
+            let tag_in: Vec<POINT> = tag_poly(0).into_iter().map(|(x, y)| POINT { x, y }).collect();
+            let rgn_tag_out = CreatePolygonRgn(&tag_out, WINDING);
+            let rgn_tag = CreatePolygonRgn(&tag_in, WINDING);
             let _ = FillRgn(dc, rgn_all, white);
+            let _ = FillRgn(dc, rgn_tag_out, white);
             let _ = FillRgn(dc, rgn_in, blue);
+            let _ = FillRgn(dc, rgn_tag, blue);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0x00FFFFFF));
+            let text: Vec<u16> = "Glide".encode_utf16().collect();
+            let _ = TextOutW(dc, TAG.0 + 11, TAG.1 + 2, &text);
             let _ = DeleteObject(rgn_all.into());
             let _ = DeleteObject(rgn_in.into());
+            let _ = DeleteObject(rgn_tag_out.into());
+            let _ = DeleteObject(rgn_tag.into());
             let _ = DeleteObject(white.into());
             let _ = DeleteObject(blue.into());
             let _ = EndPaint(h, &ps);
@@ -232,6 +275,10 @@ mod platform {
             )?;
             let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
             let rgn = CreatePolygonRgn(&OUTER.map(|(x, y)| POINT { x, y }), WINDING);
+            let tag_out: Vec<POINT> = tag_poly(1).into_iter().map(|(x, y)| POINT { x, y }).collect();
+            let rgn_tag = CreatePolygonRgn(&tag_out, WINDING);
+            let _ = CombineRgn(Some(rgn), Some(rgn), Some(rgn_tag), RGN_OR);
+            let _ = DeleteObject(rgn_tag.into());
             SetWindowRgn(h, Some(rgn), true);
             // keep it out of screenshots Glide takes
             let _ = SetWindowDisplayAffinity(h, WINDOW_DISPLAY_AFFINITY(0x11));
