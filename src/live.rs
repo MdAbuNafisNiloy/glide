@@ -821,6 +821,7 @@ fn handle_server_json(
             let agent_tx2 = agent_tx.clone();
             let notify2 = notify.clone();
             let res_tx = tool_res_tx.clone();
+            let hands = HANDS_TOOLS.contains(&name.as_str());
             let job = move || {
                 let t0 = Instant::now();
                 let result = if HANDS_TOOLS.contains(&name.as_str()) && batch < BATCH.load(Ordering::SeqCst) {
@@ -835,7 +836,7 @@ fn handle_server_json(
                     "response": { "result": result }
                 }));
             };
-            if HANDS_TOOLS.contains(&name.as_str()) {
+            if hands {
                 // one pair of hands: run in the order Live asked, one at a time
                 hands_queue().lock().unwrap().send(Box::new(job)).ok();
             } else {
