@@ -106,7 +106,9 @@ pub fn encode_som(frame: &Frame, elems: &[crate::a11y::Elem], max_w: u32, qualit
                 continue;
             }
             let col = if e.focused { [34, 211, 238] } else { [124, 92, 255] };
-            draw_rect_outline(&mut f, x, y, w.min(f.w - x), h.min(f.h - y), col);
+            let bw = w.min(f.w - x);
+            let bh = h.min(f.h - y);
+            draw_rect_outline(&mut f, x, y, bw, bh, col);
             let tag = e.id.to_string();
             let tw = (tag.len() as u32) * 6 + 6;
             let th = 11u32;
