@@ -1,5 +1,17 @@
 # What was and wasn't tested
 
+## 0.5.0
+- Built and unit-tested by GitHub Actions only (nothing compiled locally).
+- Not yet tried on a real desktop, so these are untested:
+  - the island
+  - real-mouse clicks
+  - no pause on mouse movement
+  - listening while busy
+  - `reasoning_effort` and its fallback
+  - the cloud voice (OpenAI and Gemini streaming)
+  - the new Piper voices
+  - start at sign-in on Linux and Windows
+
 ## 0.4.0 (Glide)
 - Every push is compiled and unit-tested on Linux, and compiled on Windows, by
   GitHub Actions. The README screenshots are taken from that Linux build running

@@ -53,6 +53,36 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.5
+
+- **The island.** Glide now sits as a small black pill at the top of the screen.
+  A glowing core shows its state. While it works, the island grows to show the
+  current step and a live timer, with a stop button. Click it for the full step list.
+- **Fast replies.** Glide asks the main model to keep hidden reasoning short
+  (`reasoning_effort: low`). It stops asking providers that don't support this.
+  The prompt is about half as long, and replies are capped at 600 tokens.
+  Glide plans the whole task in one reply. The decision model checks each
+  step, so the main model is only called again when something goes wrong.
+- **Your real mouse moves.** The pointer glides to each target, clicks there
+  and stays, so you can watch it work.
+- **Moving your mouse no longer stops it.** Only a real click or key press
+  pauses Glide, and only for a moment. It then looks again and carries on
+  with the same plan. You can turn the pause off.
+- **It keeps listening while it works.** It no longer reads every step aloud
+  (that was deafening the mic). Any clear sentence while it works is taken as
+  a correction or the next task.
+- **Far fewer questions.** Harmless commands and everyday buttons (Settings,
+  Accept cookies, Install) never ask. *Ask before* has three levels:
+  - sending, paying or deleting (default)
+  - only paying or deleting
+  - never
+- **New voices.** There are three choices:
+  - a cloud voice streamed as it's made (Gemini or any OpenAI-compatible speech API), with a style you can describe
+  - a better offline Piper voice
+  - a *Test voice* button to try them
+- **Starts with your computer** (Settings → Behavior), so you never have to open it.
+- Opening a link in a browser that's already open no longer waits five seconds.
+
 ## What's new in 0.4
 
 - **New name and look.** Nuvra is Glide again, with a new paper-plane logo, a
@@ -80,16 +110,16 @@ Get the latest files from **[Releases](https://github.com/MdAbuNafisNiloy/glide/
 **Linux Mint / Ubuntu / Debian (x64)**
 
 ```bash
-sudo apt install ./glide_0.4.0-1_amd64.deb
+sudo apt install ./glide_0.5.0-1_amd64.deb
 ```
 
 Then open **Glide** from the menu, or run `glide`.
 
 **Windows 10 / 11 (x64)**
 
-- **Installer:** run `Glide-Setup-0.4.0-x64.exe`. It doesn't need admin rights,
+- **Installer:** run `Glide-Setup-0.5.0-x64.exe`. It doesn't need admin rights,
   and it can start Glide when you sign in.
-- **Portable:** unzip `Glide-0.4.0-windows-x64-portable.zip` anywhere and run `glide.exe`.
+- **Portable:** unzip `Glide-0.5.0-windows-x64-portable.zip` anywhere and run `glide.exe`.
 
 The builds aren't code-signed yet, so Windows SmartScreen may warn you. Choose
 *More info → Run anyway*.

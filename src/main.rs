@@ -4,6 +4,7 @@
 mod a11y;
 mod agent;
 mod apps;
+mod autostart;
 mod config;
 mod cursor;
 mod decision;
@@ -103,7 +104,7 @@ fn main() {
         }
         Some("say") => {
             let s = config::Settings::load();
-            let t = voice::tts::Tts::new(s.tts_engine, s.piper_voice.clone(), s.tts_rate);
+            let t = voice::tts::Tts::from_settings(&s);
             t.say(&args[1..].join(" "));
             std::thread::sleep(std::time::Duration::from_millis(300));
             while t.speaking.load(Ordering::Relaxed) {

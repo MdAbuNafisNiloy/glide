@@ -3,22 +3,38 @@
 
 use crate::plan::Action;
 
-const RISK_WORDS: &[&str] = &[
-    "send", "post", "publish", "pay", "buy", "purchase", "order", "checkout", "check out", "place order", "delete",
-    "remove", "trash", "discard", "transfer", "withdraw", "submit", "confirm", "sign", "install", "uninstall", "format",
-    "erase", "unsubscribe", "reply all", "share", "tweet", "book", "subscribe", "donate", "empty", "deactivate",
-    "close account", "reset", "wipe", "approve", "accept", "agree", "upload", "forward",
+use crate::config::ConfirmLevel;
+
+/// Buttons that spend money or destroy things: asked about unless confirmations are off.
+const MONEY_WORDS: &[&str] = &[
+    "pay", "pay now", "buy", "buy now", "purchase", "place order", "checkout", "check out", "complete order", "transfer",
+    "withdraw", "donate", "delete", "delete forever", "delete account", "erase", "wipe", "format", "uninstall",
+    "empty trash", "deactivate", "close account", "factory reset",
 ];
+
+/// Buttons that send or publish something: asked about on the careful level.
+const SEND_WORDS: &[&str] = &["send", "post", "publish", "tweet", "reply all", "forward", "submit"];
+
+fn risk_word(l: &str, level: ConfirmLevel) -> Option<&'static str> {
+    if level == ConfirmLevel::Off {
+        return None;
+    }
+    MONEY_WORDS
+        .iter()
+        .find(|w| has_word(l, w))
+        .or_else(|| if level == ConfirmLevel::Careful { SEND_WORDS.iter().find(|w| has_word(l, w)) } else { None })
+        .copied()
+}
 
 /// What pressing a button with this word in it does, in plain words.
 fn effect(w: &str) -> &'static str {
     match w {
         "send" | "reply all" | "forward" | "tweet" => "which sends it",
         "post" | "publish" | "share" | "upload" => "which shares it with others",
-        "pay" | "buy" | "purchase" | "order" | "checkout" | "check out" | "place order" | "donate" | "subscribe" | "book" | "transfer" | "withdraw" => "which may spend money",
-        "delete" | "remove" | "trash" | "discard" | "erase" | "wipe" | "empty" | "format" => "which deletes something",
-        "install" | "uninstall" => "which changes what's installed",
-        "sign" | "agree" | "accept" | "approve" | "confirm" | "submit" => "which commits you to something",
+        "pay" | "pay now" | "buy" | "buy now" | "purchase" | "place order" | "checkout" | "check out" | "complete order" | "donate" | "transfer" | "withdraw" => "which may spend money",
+        "delete" | "delete forever" | "delete account" | "erase" | "wipe" | "empty trash" | "format" | "factory reset" => "which deletes something",
+        "uninstall" => "which removes an app",
+        "submit" => "which sends the form",
         _ => "which is hard to undo",
     }
 }
@@ -60,8 +76,12 @@ pub fn shell_is_dangerous(cmd: &str) -> bool {
 /// Why this step needs your OK, or None when it can just run.
 /// `label` is the name of the element being clicked, when known.
 pub fn needs_ok(a: &Action, label: Option<&str>, window: &str, typed_before: bool, s: &crate::config::Settings) -> Option<String> {
+    let level = if s.confirm_risky { s.confirm_level } else { ConfirmLevel::Off };
+    // the model's own "risky" flag counts only when it is about something this level asks for
     if let Some(r) = a.risky.as_ref().filter(|r| !r.trim().is_empty() && r.trim() != "false") {
-        return Some(r.clone());
+        if risk_word(r, level).is_some() {
+            return Some(r.clone());
+        }
     }
     let win = window.to_lowercase();
     match a.kind.as_str() {
@@ -70,20 +90,23 @@ pub fn needs_ok(a: &Action, label: Option<&str>, window: &str, typed_before: boo
             if !s.allow_shell {
                 return Some("run a terminal command (shell commands are turned off in Settings)".into());
             }
-            if !s.shell_without_asking || shell_is_dangerous(cmd) {
+            if shell_is_dangerous(cmd) || (!s.shell_without_asking && level != ConfirmLevel::Off) {
                 return Some(format!("run the command `{}`", crate::plan::clip(cmd, 80)));
             }
             None
         }
         "click" => {
             let l = label.or(a.target.as_deref()).unwrap_or("");
-            RISK_WORDS.iter().find(|w| has_word(l, w)).map(|w| format!("press \"{}\", {}", crate::plan::clip(l, 50), effect(w)))
+            risk_word(l, level).map(|w| format!("press \"{}\", {}", crate::plan::clip(l, 50), effect(w)))
         }
         "key" => {
             let k = a.keys.as_deref().unwrap_or("").to_lowercase().replace(' ', "");
             let enterish = k == "enter" || k == "return" || k == "ctrl+enter" || k == "ctrl+return";
-            if enterish && typed_before && CHAT_APPS.iter().any(|c| win.contains(c)) {
+            if level == ConfirmLevel::Careful && enterish && typed_before && CHAT_APPS.iter().any(|c| win.contains(c)) {
                 return Some("press Enter, which may send the message".into());
+            }
+            if level == ConfirmLevel::Off {
+                return None;
             }
             if k == "shift+delete" {
                 return Some("permanently delete the selection".into());
@@ -99,7 +122,7 @@ pub fn needs_ok(a: &Action, label: Option<&str>, window: &str, typed_before: boo
             if terminal && a.enter == Some(true) && shell_is_dangerous(t) {
                 return Some(format!("run `{}` in the terminal", crate::plan::clip(t, 60)));
             }
-            if a.enter == Some(true) && CHAT_APPS.iter().any(|c| win.contains(c)) {
+            if level == ConfirmLevel::Careful && a.enter == Some(true) && CHAT_APPS.iter().any(|c| win.contains(c)) {
                 return Some("type and press Enter, which may send a message".into());
             }
             None
@@ -124,7 +147,26 @@ mod tests {
         assert!(needs_ok(&a, None, "Google - Firefox", true, &s).is_none());
         a = Action::simple("shell");
         a.cmd = Some("ls".into());
+        assert!(needs_ok(&a, None, "", false, &s).is_none(), "harmless commands run without asking");
+        a.cmd = Some("xdg-open settings://".into());
+        assert!(needs_ok(&a, None, "", false, &s).is_none());
+        a.cmd = Some("sudo rm -rf /tmp/x".into());
         assert!(needs_ok(&a, None, "", false, &s).is_some());
         assert!(shell_is_dangerous("sudo rm -rf /tmp/x"));
+        // everyday buttons never ask
+        a = Action::simple("click");
+        for l in ["Settings", "Remove filter", "Accept cookies", "Install extension", "Sort order", "Share screen"] {
+            assert!(needs_ok(&a, Some(l), "Firefox", false, &s).is_none(), "{l}");
+        }
+        assert!(needs_ok(&a, Some("Place order"), "Amazon", false, &s).is_some());
+        // a model that flags a harmless step as risky is ignored
+        a.risky = Some("opens a menu".into());
+        assert!(needs_ok(&a, Some("Menu"), "Firefox", false, &s).is_none());
+        // money only: sending no longer asks
+        let mut m = crate::config::Settings::default();
+        m.confirm_level = ConfirmLevel::Money;
+        a.risky = None;
+        assert!(needs_ok(&a, Some("Send"), "Gmail", false, &m).is_none());
+        assert!(needs_ok(&a, Some("Buy now"), "Shop", false, &m).is_some());
     }
 }

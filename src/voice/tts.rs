@@ -1,6 +1,7 @@
 //! Text-to-speech.
 //! - Piper (local neural voice, ~60 MB English model) streamed to the speaker through cpal.
 //! - System voice: Windows SAPI (no download), or speech-dispatcher / espeak-ng on Linux.
+//! - Cloud voice: an OpenAI-compatible /audio/speech endpoint, streamed as raw PCM while it is made.
 //!
 //! `say()` returns at once; `stop()` cuts speech off (used for barge-in and Stop).
 
@@ -24,8 +25,34 @@ pub struct Tts {
     gen: Arc<AtomicU64>,
 }
 
+/// What the cloud voice needs to know.
+#[derive(Clone, Default)]
+struct CloudCfg {
+    provider: Option<crate::config::Provider>,
+    model: String,
+    voice: String,
+    style: String,
+    rate: f32,
+}
+
 impl Tts {
+    /// The voice chosen in Settings.
+    pub fn from_settings(s: &crate::config::Settings) -> Tts {
+        let cloud = CloudCfg {
+            provider: s.provider(&s.cloud_voice_provider).cloned(),
+            model: s.cloud_voice_model.clone(),
+            voice: s.cloud_voice.clone(),
+            style: s.cloud_voice_style.clone(),
+            rate: s.tts_rate,
+        };
+        Tts::build(s.tts_engine, s.piper_voice.clone(), s.tts_rate, cloud)
+    }
+
     pub fn new(engine: TtsEngine, voice: String, rate: f32) -> Tts {
+        Tts::build(engine, voice, rate, CloudCfg::default())
+    }
+
+    fn build(engine: TtsEngine, voice: String, rate: f32, cloud: CloudCfg) -> Tts {
         let (tx, rx) = channel::<Cmd>();
         let speaking = Arc::new(AtomicBool::new(false));
         let gen = Arc::new(AtomicU64::new(0));
@@ -48,13 +75,20 @@ impl Tts {
                                 continue;
                             }
                             if eng.is_none() && !failed {
-                                match make(engine, &voice, rate, speaking.clone()) {
+                                let made = if engine == TtsEngine::Cloud { CloudVoice::new(cloud.clone(), speaking.clone()).map(|c| Box::new(c) as Box<dyn Engine>) } else { make(engine, &voice, rate, speaking.clone()) };
+                                match made {
                                     Ok(e) => eng = Some(e),
                                     Err(e) => {
                                         crate::log::warn(&format!("voice output unavailable: {e}"));
                                         failed = true;
                                         // fall back to the system voice
-                                        if engine == TtsEngine::Piper {
+                                        // fall back to the offline natural voice, then the system voice
+                                        if engine == TtsEngine::Cloud {
+                                            if let Ok(e) = make(TtsEngine::Piper, &voice, rate, speaking.clone()) {
+                                                eng = Some(e);
+                                            }
+                                        }
+                                        if eng.is_none() && (engine == TtsEngine::Piper || engine == TtsEngine::Cloud) {
                                             if let Ok(e) = make(TtsEngine::System, &voice, rate, speaking.clone()) {
                                                 eng = Some(e);
                                             }
@@ -120,6 +154,182 @@ fn make(engine: TtsEngine, voice: &str, rate: f32, speaking: Arc<AtomicBool>) ->
         TtsEngine::System if std::env::var_os("GLIDE_TEST_TTS").is_some() => Ok(Box::new(Silent { speaking })),
         TtsEngine::System => system(rate, speaking),
         TtsEngine::Off => Err(anyhow!("off")),
+        TtsEngine::Cloud => Err(anyhow!("cloud voice needs its settings")),
+    }
+}
+
+/// A cloud voice: POST {base}/audio/speech with response_format "pcm" (24 kHz,
+/// 16-bit mono) and play the audio while it downloads, so speech starts in a
+/// fraction of a second.
+struct CloudVoice {
+    cfg: CloudCfg,
+    player: Player,
+    /// bumped by stop(); a download that sees a newer value stops feeding the speaker
+    gen: Arc<AtomicU64>,
+}
+
+impl CloudVoice {
+    fn new(cfg: CloudCfg, speaking: Arc<AtomicBool>) -> Result<CloudVoice> {
+        let p = cfg.provider.as_ref().ok_or_else(|| anyhow!("pick a provider for the cloud voice in Settings → Voice"))?;
+        if p.needs_key && crate::keys::rotation(&p.id).is_empty() {
+            return Err(anyhow!("the cloud voice needs a {} key", p.name));
+        }
+        Ok(CloudVoice { cfg, player: Player::new(24_000, speaking)?, gen: Arc::new(AtomicU64::new(0)) })
+    }
+}
+
+impl CloudVoice {
+    /// Gemini speech: streamGenerateContent with AUDIO output; each SSE event
+    /// carries base64 16-bit PCM at 24 kHz.
+    fn say_gemini(&mut self, prov: crate::config::Provider, text: &str) -> Result<()> {
+        let style = self.cfg.style.trim();
+        let prompt = if style.is_empty() { text.to_string() } else { format!("Say in this style ({style}): {text}") };
+        let body = serde_json::json!({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self.cfg.voice}}}
+            }
+        });
+        let url = format!("{}/models/{}:streamGenerateContent?alt=sse", prov.base_url.trim_end_matches('/'), self.cfg.model);
+        let q = self.player.queue.clone();
+        let armed = self.player.armed.clone();
+        let gen = self.gen.clone();
+        let mine = gen.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            use base64::Engine as _;
+            use std::io::BufRead;
+            let t0 = std::time::Instant::now();
+            let headers = crate::providers::extra_headers(&prov);
+            let resp = crate::providers::with_keys(&prov, |key| {
+                let mut rb = crate::providers::agent().post(&url).header("content-type", "application/json").header("x-goog-api-key", key);
+                for (k, v) in &headers {
+                    rb = rb.header(k, v);
+                }
+                Ok(rb.send_json(&body)?)
+            });
+            let resp = match resp {
+                Ok(r) => r,
+                Err(e) => {
+                    crate::log::warn(&format!("cloud voice: {}", crate::keys::redact(&e.to_string())));
+                    armed.store(true, Ordering::SeqCst);
+                    return;
+                }
+            };
+            let rd = std::io::BufReader::new(resp.into_body().into_reader());
+            let mut first = true;
+            for line in rd.lines() {
+                let Ok(line) = line else { break };
+                if gen.load(Ordering::SeqCst) != mine {
+                    return;
+                }
+                let Some(data) = line.strip_prefix("data:") else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(data.trim()) else { continue };
+                for part in v["candidates"][0]["content"]["parts"].as_array().cloned().unwrap_or_default() {
+                    let Some(b64) = part["inlineData"]["data"].as_str() else { continue };
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else { continue };
+                    if first {
+                        crate::log::info(&format!("cloud voice first audio in {} ms", t0.elapsed().as_millis()));
+                        first = false;
+                        armed.store(true, Ordering::SeqCst);
+                    }
+                    let mut q = q.lock().unwrap();
+                    for c in bytes.chunks_exact(2) {
+                        q.push_back(i16::from_le_bytes([c[0], c[1]]));
+                    }
+                }
+            }
+            armed.store(true, Ordering::SeqCst);
+        });
+        Ok(())
+    }
+}
+
+impl Engine for CloudVoice {
+    fn say(&mut self, text: &str) -> Result<()> {
+        let prov = self.cfg.provider.clone().ok_or_else(|| anyhow!("no cloud voice provider"))?;
+        if prov.wire == crate::config::Wire::Gemini {
+            return self.say_gemini(prov, text);
+        }
+        let mut body = serde_json::json!({
+            "model": self.cfg.model,
+            "input": text,
+            "voice": self.cfg.voice,
+            "response_format": "pcm",
+        });
+        if !self.cfg.style.trim().is_empty() {
+            body["instructions"] = serde_json::json!(self.cfg.style.trim());
+        }
+        if (self.cfg.rate - 1.0).abs() > 0.02 {
+            body["speed"] = serde_json::json!(self.cfg.rate.clamp(0.5, 2.0));
+        }
+        let url = format!("{}/audio/speech", prov.base_url.trim_end_matches('/'));
+        let q = self.player.queue.clone();
+        let armed = self.player.armed.clone();
+        let gen = self.gen.clone();
+        let mine = gen.load(Ordering::SeqCst);
+        // armed (which ends "speaking" after a short silence) only once audio arrives,
+        // so the wait for the first bytes doesn't count as the end of speech
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let headers = crate::providers::extra_headers(&prov);
+            let resp = crate::providers::with_keys(&prov, |key| {
+                let mut rb = crate::providers::agent().post(&url).header("content-type", "application/json");
+                if !key.is_empty() {
+                    rb = rb.header("authorization", &format!("Bearer {key}"));
+                }
+                for (k, v) in &headers {
+                    rb = rb.header(k, v);
+                }
+                Ok(rb.send_json(&body)?)
+            });
+            let resp = match resp {
+                Ok(r) => r,
+                Err(e) => {
+                    crate::log::warn(&format!("cloud voice: {}", crate::keys::redact(&e.to_string())));
+                    armed.store(true, Ordering::SeqCst);
+                    return;
+                }
+            };
+            use std::io::Read;
+            let mut rd = resp.into_body().into_reader();
+            let mut buf = [0u8; 4800];
+            let mut odd: Option<u8> = None;
+            let mut first = true;
+            loop {
+                if gen.load(Ordering::SeqCst) != mine {
+                    return;
+                }
+                let n = match rd.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                if first {
+                    crate::log::info(&format!("cloud voice first audio in {} ms", t0.elapsed().as_millis()));
+                    first = false;
+                    armed.store(true, Ordering::SeqCst);
+                }
+                let mut q = q.lock().unwrap();
+                let mut i = 0;
+                if let Some(b) = odd.take() {
+                    q.push_back(i16::from_le_bytes([b, buf[0]]));
+                    i = 1;
+                }
+                while i + 1 < n {
+                    q.push_back(i16::from_le_bytes([buf[i], buf[i + 1]]));
+                    i += 2;
+                }
+                if i < n {
+                    odd = Some(buf[i]);
+                }
+            }
+            armed.store(true, Ordering::SeqCst);
+        });
+        Ok(())
+    }
+    fn stop(&mut self) {
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        self.player.queue.lock().unwrap().clear();
     }
 }
 

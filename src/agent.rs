@@ -131,37 +131,16 @@ struct Obs {
     screen: (u32, u32),
 }
 
-const SYSTEM: &str = r#"You are Glide, a fast computer-use agent on the user's {OS} desktop. You act by replying with ONE JSON object and nothing else. Do not use tool calls, function calls, XML, DSML or markdown:
-{"say":"<short sentence for the user, or null>","plan":[<actions>],"done":<true if the task is finished once these actions run>,"ask":"<question only if you truly need the user>"}
-
-Actions. All coordinates use the same space as the element list and the image.
-{"do":"click","id":12}                       click element 12 from the list. Add "n":2 for double, "button":"right"
-{"do":"click","x":300,"y":200}               click a point (only when no listed element fits)
-{"do":"click","target":"Compose button"}     click something that will only appear after earlier steps
-{"do":"type","text":"hello","enter":true}    type into the focused field (click the field first if needed)
-{"do":"key","keys":"ctrl+l"}                 keys: ctrl alt shift super enter esc tab space backspace delete up down left right home end pageup pagedown f1-f12
-{"do":"scroll","dy":5}                       positive scrolls down; add "x","y" to scroll over a spot
-{"do":"drag","x":1,"y":2,"x2":3,"y2":4}
-{"do":"open","app":"firefox"}  {"do":"open","url":"https://...","browser":"brave"}  {"do":"open","path":"~/Downloads"}
-{"do":"focus","window":"words from the title"}
-{"do":"wait","ms":800}
-{"do":"look"}                                stop here and get a fresh screenshot before planning more
-{"do":"note","text":"...","x":1,"y":2}       show a note on screen;  {"do":"circle","x":1,"y":2,"r":40} highlight a spot
-{"do":"shell","cmd":"..."}                   run a shell command; its output comes back to you
-
-Add "expect":"<what should be visible afterwards>" to steps whose result matters. A fast checker verifies it, so you are not asked again unless something went wrong.
-Add "risky":"<why>" to any step that sends, posts, pays, buys, deletes, submits or can't be undone. The user is asked first.
-
-Rules:
-- Plan as many steps as you can confidently predict (up to about 10). Prefer "open", URLs and keyboard shortcuts over clicking through menus; they are instant.
-- Use element ids when an element is listed; they are exact. Use "target" for things not on screen yet.
-- To get to a website, "open" its URL directly (or use ctrl+l in an open browser) instead of clicking around.
-- If the user wants to be shown how, use note/circle on the right spot and set done, without doing it for them.
-- Never type passwords, card numbers or codes; ask the user to do that part.
-- Never touch a lock screen or password prompt: don't click it, press keys on it or run commands about it. Set done and say the user needs to unlock first.
-- When the task is finished, set done true. Don't repeat steps that already worked.
-- Questions you can answer from the screen or your knowledge: put the answer in "say", empty plan, done true.
-- "say" must be short (under 20 words) and plain. Reply with the JSON object only, no markdown."#;
+const SYSTEM: &str = r#"You are Glide, a fast computer-use agent on {OS}. Reply with ONE JSON object only, no markdown or tool calls:
+{"say":"<under 12 words, or null>","plan":[<actions>],"done":<true if finished after these actions>,"ask":"<only if you must ask the user>"}
+Actions (coordinates use the element/image space):
+{"do":"click","id":12}  {"do":"click","target":"Compose button"}  {"do":"click","x":300,"y":200}  (+"n":2 double, "button":"right")
+{"do":"type","text":"hi","enter":true}  {"do":"key","keys":"ctrl+l"}  {"do":"scroll","dy":5}  {"do":"drag","x":1,"y":2,"x2":3,"y2":4}
+{"do":"open","app":"firefox"}  {"do":"open","url":"https://..."}  {"do":"open","path":"~/Downloads"}  {"do":"focus","window":"title words"}
+{"do":"wait","ms":500}  {"do":"look"}  {"do":"shell","cmd":"..."}  {"do":"note","text":"...","x":1,"y":2}
+Add "expect":"<what should be visible>" to the key steps; a fast checker verifies them so you aren't called again.
+Add "risky":"<why>" only for paying, buying, deleting or sending a message.
+Rules: plan the WHOLE task in one reply when you can (up to 12 steps), using "target" for things that appear after earlier steps. Prefer open/URLs/keyboard shortcuts over menus. Use ids for listed elements. Never type passwords or touch lock screens. For questions, answer in "say" with an empty plan and done true."#;
 
 pub fn system_prompt(s: &Settings) -> String {
     let os = if cfg!(windows) { "Windows" } else { "Linux" };
@@ -367,12 +346,17 @@ fn focus_a_field(cx: &mut Ctx) {
 
 /// After opening something, wait (locally, for free) until a new window takes focus.
 fn wait_new_window(cx: &Ctx, before: Option<u64>) {
+    let title0 = wm::active().map(|w| w.title).unwrap_or_default();
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_millis(5000) && !cx.stopped() {
-        std::thread::sleep(Duration::from_millis(150));
+    while t0.elapsed() < Duration::from_millis(4000) && !cx.stopped() {
+        std::thread::sleep(Duration::from_millis(60));
         if let Some(w) = wm::active() {
-            if Some(w.id) != before && w.pid != wm::own_pid() {
-                std::thread::sleep(Duration::from_millis(350)); // let it paint
+            if w.pid == wm::own_pid() {
+                continue;
+            }
+            // a new window, or the same browser showing a new tab
+            if Some(w.id) != before || (t0.elapsed() > Duration::from_millis(150) && w.title != title0) {
+                std::thread::sleep(Duration::from_millis(220)); // let it paint
                 return;
             }
         }
@@ -385,7 +369,7 @@ fn observe(cx: &Ctx, with_frame: bool) -> Obs {
     let win = wm::active().filter(|w| w.pid != wm::own_pid());
     let elems = if cx.s.use_accessibility {
         match &win {
-            Some(w) => a11y::snapshot(w.pid, &w.title, Duration::from_millis(700), 150),
+            Some(w) => a11y::snapshot(w.pid, &w.title, Duration::from_millis(600), 100),
             None => vec![],
         }
     } else {
@@ -699,7 +683,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
                 return Ok(msg.to_string());
             }
             // a couple of failed rounds in a row: stop and wait for the user
-            let real_fail = !why.starts_with("You asked for a fresh look") && !why.starts_with("The user used the mouse");
+            let real_fail = !why.starts_with("You asked for a fresh look") && !why.starts_with("The user just added");
             if real_fail {
                 fails_in_a_row += 1;
                 if fails_in_a_row >= 3 {
@@ -707,7 +691,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
                 }
             }
             // the same problem three times in a row: stop instead of burning calls
-            if why == last_why {
+            if why == last_why && real_fail {
                 same_why += 1;
                 if same_why >= 2 {
                     return Err(anyhow!("I'm stuck: {why} I tried 3 times, so I stopped to save calls."));
@@ -807,8 +791,11 @@ fn set_cursor(cx: &Ctx, x: i32, y: i32) {
 /// Show Glide's pointer moving to (x, y) and give it time to arrive.
 fn glide_to(cx: &Ctx, x: i32, y: i32) {
     set_cursor(cx, x, y);
+    if cx.s.real_mouse {
+        return; // the real pointer's own move is the animation
+    }
     let (g, _, _) = cx.s.action_speed.timings();
-    std::thread::sleep(Duration::from_millis((g as u64).clamp(90, 260)));
+    std::thread::sleep(Duration::from_millis((g as u64).clamp(60, 200)));
 }
 
 /// A short phrase to say out loud for an action, or None for small steps.
@@ -850,7 +837,7 @@ fn yield_to_user(cx: &Ctx) -> bool {
             return true;
         }
         let quiet = crate::input::now_ms().saturating_sub(cx.sh.last_user_input_ms.load(Ordering::Relaxed));
-        if quiet > 1500 {
+        if quiet > 800 {
             cx.sh.paused.store(false, Ordering::Relaxed);
             cx.emit(Ev::Status("Resuming".into()));
             return true;
@@ -970,7 +957,12 @@ fn grid_ground(cx: &Ctx, label: &str) -> Option<(i32, i32)> {
 #[allow(clippy::too_many_arguments)]
 fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &mut bool, goal: &str, log: &mut Vec<String>) -> Result<Flow> {
     if yield_to_user(cx) {
-        return Ok(Flow::Replan("The user used the mouse or keyboard; the screen may have changed.".into()));
+        // you used the computer for a moment: look again, then carry on with the same plan
+        *stale = true;
+    }
+    if !cx.sh.steering.lock().unwrap().is_empty() {
+        // something new was said while working: plan again with it right away
+        return Ok(Flow::Replan("The user just added an instruction.".into()));
     }
     if crate::lock::check().is_some() {
         // never act on a lock screen; the loop waits for the unlock and plans again
@@ -1048,7 +1040,7 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
                 cx.input.move_to(x, y)?;
             } else {
                 let plain = a.n.unwrap_or(1) == 1 && a.button.as_deref().unwrap_or("left") == "left";
-                let done = plain && elem.as_ref().map(|e| a11y::activate(e)).unwrap_or(false);
+                let done = !cx.s.real_mouse && plain && elem.as_ref().map(|e| a11y::activate(e)).unwrap_or(false);
                 if !done {
                     cx.input.click(x, y, a.button.as_deref().unwrap_or("left"), a.n.unwrap_or(1))?;
                 }
@@ -1061,7 +1053,7 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
         "type" => {
             if let Some((x, y)) = point {
                 glide_to(cx, x, y);
-                let focused = elem.as_ref().map(|e| a11y::focus(e)).unwrap_or(false);
+                let focused = !cx.s.real_mouse && elem.as_ref().map(|e| a11y::focus(e)).unwrap_or(false);
                 if !focused {
                     cx.input.click(x, y, "left", 1)?;
                 }
@@ -1152,9 +1144,20 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             let input = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob));
             match decision::decide(&cx.s, &input, img.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
                 Ok(ans) => {
-                    let p = ans[0].yes;
+                    let mut p = ans[0].yes;
                     *o = ob;
                     *stale = false;
+                    if p < 0.35 && !cx.stopped() {
+                        // often it's just still loading: one more quick look before calling the planner
+                        std::thread::sleep(Duration::from_millis(600));
+                        let ob2 = observe(cx, decision::sees_images(&cx.s));
+                        let img2 = if decision::sees_images(&cx.s) { img_of(cx, &ob2, 768) } else { None };
+                        let input2 = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob2));
+                        if let Ok(a2) = decision::decide(&cx.s, &input2, img2.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
+                            p = a2[0].yes;
+                        }
+                        *o = ob2;
+                    }
                     if p < 0.35 {
                         log.push(format!("   check failed: expected \"{expect}\" (p={p:.2})"));
                         return Ok(Flow::Replan(format!("After \"{desc}\" the expected result (\"{expect}\") is not on screen.")));

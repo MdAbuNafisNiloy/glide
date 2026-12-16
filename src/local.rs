@@ -37,7 +37,7 @@ const BROWSERS: &[&str] = &["chrome", "google chrome", "firefox", "brave", "edge
 
 pub fn clean(utt: &str) -> String {
     let mut t = utt.trim().trim_end_matches(['.', '!', '?']).trim().to_lowercase();
-    for p in ["hey glide", "ok glide", "glide", "please", "can you", "could you", "would you", "will you", "i want you to", "i want to", "go ahead and", "just"] {
+    for p in ["hey glide", "ok glide", "okay glide", "glide", "jarvis", "hey", "please", "can i", "can you", "could you", "would you", "will you", "can you please", "please", "i need you to", "i want you to", "i want to", "go ahead and", "just", "now"] {
         if let Some(rest) = t.strip_prefix(p) {
             t = rest.trim_start_matches([',', ' ']).to_string();
         }

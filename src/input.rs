@@ -38,17 +38,20 @@ impl Input {
         let (glide_ms, _, _) = self.speed.timings();
         AGENT_X.store(x, Ordering::Relaxed);
         AGENT_Y.store(y, Ordering::Relaxed);
-        if glide_ms > 0 {
-            let (sx, sy) = self.location();
-            let steps = (glide_ms / 12).max(2);
+        let (sx, sy) = self.location();
+        let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
+        if glide_ms > 0 && dist > 4.0 {
+            // short hops are quicker than long ones; ease out so it lands softly
+            let ms = (glide_ms as f64 * (0.45 + (dist / 1400.0).min(0.55))).round() as u64;
+            let steps = (ms / 7).max(3);
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
-                let t = t * t * (3.0 - 2.0 * t); // ease in-out
+                let t = 1.0 - (1.0 - t).powi(3); // ease out
                 let nx = sx as f64 + (x - sx) as f64 * t;
                 let ny = sy as f64 + (y - sy) as f64 * t;
                 mark();
                 self.e.move_mouse(nx.round() as i32, ny.round() as i32, Coordinate::Abs)?;
-                std::thread::sleep(Duration::from_millis(12));
+                std::thread::sleep(Duration::from_millis(7));
             }
         }
         mark();
@@ -56,22 +59,12 @@ impl Input {
         Ok(())
     }
 
-    /// Click at (x, y) without taking the user's pointer away: Glide's own
-    /// pointer shows where it acts, the real one jumps there for the click
-    /// and comes straight back.
+    /// Move the real pointer to (x, y) so you can see where Glide acts, then click.
+    /// The pointer stays there, like a person's would.
     pub fn click(&mut self, x: i32, y: i32, button: &str, n: u32) -> Result<()> {
-        let back = self.location();
-        AGENT_X.store(x, Ordering::Relaxed);
-        AGENT_Y.store(y, Ordering::Relaxed);
-        mark();
-        self.e.move_mouse(x, y, Coordinate::Abs)?;
-        std::thread::sleep(Duration::from_millis(8));
-        let r = self.click_here(button, n);
-        std::thread::sleep(Duration::from_millis(15));
-        mark();
-        let _ = self.e.move_mouse(back.0, back.1, Coordinate::Abs);
-        mark();
-        r
+        self.move_to(x, y)?;
+        std::thread::sleep(Duration::from_millis(12));
+        self.click_here(button, n)
     }
 
     fn click_here(&mut self, button: &str, n: u32) -> Result<()> {

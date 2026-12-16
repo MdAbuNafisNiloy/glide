@@ -183,6 +183,9 @@ fn data_url(img: &ImageData) -> String {
     format!("data:image/jpeg;base64,{}", img.jpeg_b64)
 }
 
+/// Providers that rejected `reasoning_effort` this session.
+static NO_REASONING_OPT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// Send a chat request. `on_delta` receives text as it streams in.
 pub fn chat(
     s: &Settings,
@@ -199,8 +202,17 @@ pub fn chat(
     }
     let stream = s.stream;
     let t0 = std::time::Instant::now();
+    // ask for short hidden reasoning unless this provider said it doesn't take the option
+    let fast = s.fast_reasoning && !NO_REASONING_OPT.lock().unwrap().contains(&prov.id);
     let mut res = match prov.wire {
-        Wire::OpenAi => openai_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, cancel, on_delta),
+        Wire::OpenAi => match openai_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, fast, cancel, on_delta) {
+            Err(e) if fast && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
+                crate::log::info(&format!("{} doesn't take reasoning_effort; retrying without it", prov.name));
+                NO_REASONING_OPT.lock().unwrap().insert(prov.id.clone());
+                openai_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, false, cancel, on_delta)
+            }
+            r => r,
+        },
         Wire::Anthropic => anthropic_chat(&prov, &mref.model, msgs, max_tokens, stream, cancel, on_delta),
         Wire::Gemini => gemini_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, cancel, on_delta),
     }?;
@@ -260,6 +272,7 @@ fn openai_chat(
     max_tokens: u32,
     json_mode: bool,
     stream: bool,
+    fast: bool,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ChatResult> {
@@ -286,6 +299,10 @@ fn openai_chat(
         body["max_completion_tokens"] = json!(max_tokens);
     } else {
         body["max_tokens"] = json!(max_tokens);
+    }
+    if fast {
+        // reasoning models otherwise think for many seconds before the first action
+        body["reasoning_effort"] = json!("low");
     }
     if json_mode && prov.id == "openai" {
         body["response_format"] = json!({"type": "json_object"});

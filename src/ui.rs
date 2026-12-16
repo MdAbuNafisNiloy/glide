@@ -2,7 +2,7 @@
 //! working border), global hotkey, Esc-Esc stop and voice wiring.
 
 use crate::agent::{self, Ev, Shared};
-use crate::config::{ActionSpeed, DecisionKind, ModelRef, Price, Provider, Settings, TtsEngine, Wire};
+use crate::config::{ActionSpeed, ConfirmLevel, DecisionKind, ModelRef, Price, Provider, Settings, TtsEngine, Wire};
 use crate::keys::{self, KeyEntry, KeyStore};
 use crate::voice::{models, stt, tts::Tts};
 use eframe::egui::{self, Color32, RichText};
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 pub static PANEL_FOCUSED: AtomicBool = AtomicBool::new(false);
 pub static PANEL_HOVERED: AtomicBool = AtomicBool::new(false);
+/// Settings → Behavior: pause while you click or type outside Glide.
+pub static PAUSE_ON_USER: AtomicBool = AtomicBool::new(true);
 
 
 #[derive(Clone)]
@@ -32,7 +34,13 @@ enum View {
 
 /// Sizes of the shapes (without the shadow margin).
 const CLOUD: egui::Vec2 = egui::vec2(60.0, 60.0);
-const CHIP_H: f32 = 30.0;
+const CHIP_H: f32 = 32.0;
+/// The resting island at the top of the screen.
+const ISLAND: egui::Vec2 = egui::vec2(124.0, 32.0);
+/// The island while a task runs.
+const ISLAND_WORK_H: f32 = 40.0;
+const ISL_TEXT: Color32 = Color32::from_rgb(236, 240, 250);
+const ISL_MUTED: Color32 = Color32::from_rgb(140, 148, 170);
 const HUD: egui::Vec2 = egui::vec2(640.0, 72.0);
 const REVIEW_H: f32 = 208.0;
 const WAIT_H: f32 = 92.0;
@@ -47,7 +55,60 @@ const SETTINGS: egui::Vec2 = egui::vec2(780.0, 600.0);
 /// Window size at start (the idle cloud).
 pub fn start_size() -> (f32, f32) {
     let m = margin();
-    (CLOUD.x + 2.0 * m, CLOUD.y + 2.0 * m)
+    (ISLAND.x + 2.0 * m, ISLAND.y + 2.0 * m)
+}
+
+/// The island: a near-black pill with a soft shadow and a thin rim. While
+/// `busy`, a light sweeps along its lower edge.
+fn paint_island(p: &egui::Painter, r: egui::Rect, t: f32, busy: bool, warn: bool) {
+    let rad = r.height() / 2.0;
+    if GLASS.load(Ordering::Relaxed) {
+        let sh = egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(110) };
+        p.add(sh.as_shape(r, rad));
+    }
+    p.rect_filled(r, rad, Color32::from_rgb(7, 8, 13));
+    let rim = if warn { WARN.gamma_multiply(0.8) } else { Color32::from_rgba_unmultiplied(120, 140, 255, 40) };
+    p.rect_stroke(r, rad, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+    if busy && !warn {
+        // a sweep of light under the island, like a scanner
+        let w = r.width() - 2.0 * rad;
+        let u = ((t * 0.9) % 1.0) * 2.0;
+        let u = if u > 1.0 { 2.0 - u } else { u };
+        let cx = r.left() + rad + w * u;
+        let y = r.bottom() - 1.0;
+        for i in 0..14 {
+            let f = i as f32 / 14.0;
+            let a = (1.0 - f) * 0.9;
+            let half = 4.0 + f * 38.0;
+            let col = lerp_c(pal().teal, pal().accent, f).gamma_multiply(a * 0.35);
+            p.line_segment([egui::pos2((cx - half).max(r.left() + rad * 0.6), y), egui::pos2((cx + half).min(r.right() - rad * 0.6), y)], egui::Stroke::new(1.4, col));
+        }
+    }
+}
+
+/// The glowing core inside the island: a ring and a bright centre. It
+/// spins while working, swells with your voice while listening and pulses
+/// while speaking.
+fn paint_core(p: &egui::Painter, c: egui::Pos2, r: f32, t: f32, level: f32, listening: bool, speaking: bool, busy: bool, off: bool) {
+    let (a, b) = if off { (ISL_MUTED, ISL_MUTED) } else { (pal().teal, pal().accent) };
+    let swell = if listening { (level * 60.0).min(1.0) } else { 0.0 };
+    let pulse = if speaking { (t * 8.0).sin() * 0.5 + 0.5 } else { (t * 1.8).sin() * 0.5 + 0.5 };
+    soft_disc(p, c, r * (2.0 + swell * 0.8), a.gamma_multiply(0.22 + 0.18 * pulse + 0.3 * swell));
+    if busy {
+        // three short arcs turning around the core
+        for k in 0..3 {
+            let a0 = t * 5.0 + k as f32 * std::f32::consts::TAU / 3.0;
+            let pts: Vec<egui::Pos2> = (0..=8).map(|i| {
+                let ang = a0 + i as f32 * 0.11;
+                c + egui::vec2(ang.cos(), ang.sin()) * (r + 2.5)
+            }).collect();
+            p.add(egui::Shape::line(pts, egui::Stroke::new(1.6, lerp_c(a, b, k as f32 / 2.0))));
+        }
+    } else {
+        p.circle_stroke(c, r + 1.5 + swell * 2.5, egui::Stroke::new(1.2, a.gamma_multiply(0.75)));
+    }
+    grad_circle(p, c, r * (0.62 + 0.12 * pulse), lerp_c(Color32::WHITE, a, 0.35), b, c.y - r, c.y + r);
+    soft_disc(p, c, r * 0.45, Color32::from_white_alpha(170));
 }
 
 /// What the window looks like right now.
@@ -379,6 +440,51 @@ impl Tab {
     }
 }
 
+fn tts_label(e: TtsEngine) -> &'static str {
+    match e {
+        TtsEngine::Cloud => "Cloud voice (most natural, needs a key)",
+        TtsEngine::Piper => "Natural offline voice (Piper)",
+        TtsEngine::System => "System voice (robotic, no download)",
+        TtsEngine::Off => "Off",
+    }
+}
+
+/// Offline Piper voices worth offering (id, description).
+const PIPER_VOICES: [(&str, &str); 6] = [
+    ("en_GB-alan-medium", "Alan · British male (default)"),
+    ("en_GB-northern_english_male-medium", "Northern English male"),
+    ("en_US-ryan-high", "Ryan · US male, high quality"),
+    ("en_GB-jenny_dioco-medium", "Jenny · British female"),
+    ("en_US-amy-medium", "Amy · US female"),
+    ("en_US-lessac-medium", "Lessac · US female (old default)"),
+];
+
+pub const GEMINI_TTS_MODEL: &str = "gemini-2.5-flash-preview-tts";
+
+/// Gemini speech voices (id, description).
+const GEMINI_VOICES: [(&str, &str); 8] = [
+    ("Charon", "informative male"),
+    ("Orus", "firm male"),
+    ("Iapetus", "clear male"),
+    ("Fenrir", "excitable male"),
+    ("Kore", "firm female"),
+    ("Zephyr", "bright female"),
+    ("Aoede", "breezy female"),
+    ("Puck", "upbeat"),
+];
+
+/// OpenAI-style cloud voices (id, description).
+const CLOUD_VOICES: [(&str, &str); 8] = [
+    ("fable", "British, warm"),
+    ("onyx", "deep male"),
+    ("ash", "clear male"),
+    ("echo", "calm male"),
+    ("sage", "measured"),
+    ("nova", "bright female"),
+    ("coral", "friendly female"),
+    ("alloy", "neutral"),
+];
+
 /// Ideas shown under the command bar before you have a history.
 const EXAMPLES: [&str; 7] = [
     "Open YouTube and search lo-fi music",
@@ -483,15 +589,25 @@ impl GlideApp {
         if s.tts_engine == TtsEngine::Piper && !models::piper_exe().exists() {
             s.tts_engine = TtsEngine::System;
         }
-        crate::cursor::set_enabled(true);
+        crate::cursor::set_enabled(!s.real_mouse);
+        PAUSE_ON_USER.store(s.pause_on_user, Ordering::Relaxed);
         let ks = KeyStore::load();
+        {
+            // cloud voice: switch to a provider you actually have a key for
+            let has = |id: &str| ks.providers.get(id).map(|v| !v.is_empty()).unwrap_or(false);
+            if !has(&s.cloud_voice_provider) && has("gemini") {
+                s.cloud_voice_provider = "gemini".into();
+                s.cloud_voice_model = GEMINI_TTS_MODEL.into();
+                s.cloud_voice = "Charon".into();
+            }
+        }
         keys::set_global(ks.clone());
         let (tx, rx) = channel();
         let (bg_tx, bg_rx) = channel();
         let sh = Arc::new(Shared::default());
         set_theme(&s.theme);
         style(&cc.egui_ctx);
-        let tts = Tts::new(s.tts_engine, s.piper_voice.clone(), s.tts_rate);
+        let tts = Tts::from_settings(&s);
         let mut app = GlideApp {
             ks,
             sh: sh.clone(),
@@ -521,7 +637,7 @@ impl GlideApp {
             hotkeys: None,
             hotkey_id: None,
             hotkey_err: None,
-            overlay_on: true,
+            overlay_on: !s.real_mouse,
             queue: Default::default(),
             now_doing: String::new(),
             focus_input: false,
@@ -569,6 +685,10 @@ impl GlideApp {
                 ];
             }
             _ => {}
+        }
+        // the natural voice changed (new default) but its file isn't here yet: fetch it quietly
+        if app.s.tts_engine == TtsEngine::Piper && models::piper_exe().exists() && !models::voice_model(&app.s.piper_voice).exists() {
+            app.start_voice_download(true);
         }
         app.register_hotkey();
         start_watchers(sh, cc.egui_ctx.clone(), bg_tx);
@@ -862,7 +982,7 @@ impl GlideApp {
                     self.now_doing = format!("{p}…");
                     self.lines.push(Line::Step(p.clone()));
                     // say it out loud if nothing else is being said
-                    if self.s.speak_replies && !self.tts.speaking.load(Ordering::Relaxed) && self.last_progress_said.elapsed() > Duration::from_millis(900) && self.sh.pending_ok.lock().unwrap().is_none() {
+                    if self.s.speak_replies && self.s.speak_progress && !self.tts.speaking.load(Ordering::Relaxed) && self.last_progress_said.elapsed() > Duration::from_millis(900) && self.sh.pending_ok.lock().unwrap().is_none() {
                         self.say_out(&p.clone());
                         self.last_progress_said = Instant::now();
                     }
@@ -933,7 +1053,7 @@ impl GlideApp {
                     self.dl_running = false;
                     match r {
                         Ok(()) => {
-                            self.tts = Tts::new(self.s.tts_engine, self.s.piper_voice.clone(), self.s.tts_rate);
+                            self.tts = Tts::from_settings(&self.s);
                             self.s.voice_enabled = true;
                             self.set_mic(true);
                             if self.mic_on {
@@ -1113,6 +1233,8 @@ impl GlideApp {
         let p = ui.painter().clone();
         let cy = r.center().y;
         let ix = r.left() + 18.0;
+        let t = ui.input(|i| i.time) as f32;
+        let lv0 = self.listener.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0);
         match kind {
             1 => {
                 p.circle_filled(egui::pos2(ix, cy), 7.0, GREEN.gamma_multiply(0.18));
@@ -1132,15 +1254,12 @@ impl GlideApp {
             3 => {
                 p.circle_filled(egui::pos2(ix, cy), 3.5, pal().accent);
             }
-            _ => {
-                let lv = self.listener.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0);
-                p.circle_filled(egui::pos2(ix, cy), 3.5 + (lv * 40.0).min(2.0), GREEN);
-            }
+            _ => paint_core(&p, egui::pos2(ix, cy), 6.0, t, lv0, self.mic_on, false, false, false),
         }
         let col = match kind {
             4 => RED,
-            6 => pal().accent,
-            _ => pal().text,
+            6 => pal().teal,
+            _ => ISL_TEXT,
         };
         let font = egui::FontId::proportional(13.0);
         let g = p.layout_no_wrap(text, font, col);
@@ -1150,12 +1269,102 @@ impl GlideApp {
         if kind == 0 || kind == 6 {
             let br = egui::Rect::from_center_size(egui::pos2(r.right() - 17.0, cy), egui::vec2(22.0, 22.0));
             let resp = ui.interact(br, egui::Id::new("chip-mute"), egui::Sense::click());
-            p.circle_filled(br.center(), 10.0, if resp.hovered() { pal().tint(40) } else { pal().tint(22) });
-            p.rect_filled(egui::Rect::from_center_size(br.center(), egui::vec2(7.0, 7.0)), 1.5, pal().text);
+            p.circle_filled(br.center(), 10.0, if resp.hovered() { Color32::from_white_alpha(40) } else { Color32::from_white_alpha(18) });
+            p.rect_filled(egui::Rect::from_center_size(br.center(), egui::vec2(7.0, 7.0)), 1.5, ISL_TEXT);
             if resp.on_hover_text("Stop listening").clicked() {
                 self.set_mic(false);
             }
         }
+    }
+
+    /// Width of the working island: fits the step text.
+    fn work_width(&self, ctx: &egui::Context) -> f32 {
+        let (cap, _) = self.step_caption();
+        let w = ctx.fonts_mut(|f| f.layout_no_wrap(crate::plan::clip(&cap, 64), egui::FontId::proportional(13.0), ISL_TEXT).size().x);
+        (w + 40.0 + 60.0 + 40.0).clamp(240.0, 560.0)
+    }
+
+    /// The resting island: the core, and the mic level or the hotkey.
+    fn idle_row(&mut self, ui: &mut egui::Ui, r: egui::Rect) {
+        let p = ui.painter().clone();
+        let t = ui.input(|i| i.time) as f32;
+        let cy = r.center().y;
+        let lv = self.listener.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0);
+        let speaking = self.tts.speaking.load(Ordering::Relaxed);
+        let off = !self.mic_on && self.mic_error.is_some() && !self.dl_running;
+        paint_core(&p, egui::pos2(r.left() + 17.0, cy), 6.0, t, lv, self.mic_on, speaking, false, off);
+        let rest = egui::Rect::from_min_max(egui::pos2(r.left() + 32.0, cy - 8.0), egui::pos2(r.right() - 12.0, cy + 8.0));
+        if self.mic_on || speaking {
+            paint_wave(&p, rest, &self.levels, t, if speaking { 2 } else { 1 });
+        } else {
+            p.text(rest.center(), egui::Align2::CENTER_CENTER, pretty_key(&self.s.hotkey), egui::FontId::proportional(11.5), ISL_MUTED);
+        }
+    }
+
+    /// The working island: spinning core | step | seconds | stop.
+    fn work_row(&mut self, ui: &mut egui::Ui, r: egui::Rect) {
+        let p = ui.painter().clone();
+        let t = ui.input(|i| i.time) as f32;
+        let cy = r.center().y;
+        let bg = ui.interact(r, egui::Id::new("isl-bg"), egui::Sense::click_and_drag());
+        if bg.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if bg.on_hover_text("Click for the steps, Esc twice to stop").clicked() {
+            self.view = View::Chat;
+        }
+        let lv = self.listener.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0);
+        let waiting = self.sh.pending_ok.lock().unwrap().is_some();
+        paint_core(&p, egui::pos2(r.left() + 20.0, cy), 6.5, t, lv, self.mic_on, self.tts.speaking.load(Ordering::Relaxed), !waiting, false);
+        let (cap, col) = self.step_caption();
+        let col = if col == WARN { WARN } else { ISL_TEXT };
+        let g = p.layout_no_wrap(crate::plan::clip(&cap, 64), egui::FontId::proportional(13.0), col);
+        p.galley(egui::pos2(r.left() + 38.0, cy - g.size().y / 2.0), g, col);
+        let secs = self.task_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+        p.text(egui::pos2(r.right() - 40.0, cy), egui::Align2::RIGHT_CENTER, format!("{secs:.1}s"), egui::FontId::monospace(11.5), ISL_MUTED);
+        let sr = egui::Rect::from_center_size(egui::pos2(r.right() - 20.0, cy), egui::vec2(24.0, 24.0));
+        let resp = ui.interact(sr, egui::Id::new("isl-stop"), egui::Sense::click());
+        p.circle_filled(sr.center(), 11.0, if resp.hovered() { RED } else { RED.gamma_multiply(0.75) });
+        p.rect_filled(egui::Rect::from_center_size(sr.center(), egui::vec2(7.5, 7.5)), 1.5, Color32::WHITE);
+        if resp.on_hover_text("Stop (Esc twice)").clicked() {
+            self.stop();
+        }
+        ui.ctx().request_repaint();
+    }
+
+    /// Click the resting island to ask, drag to move, right-click for more.
+    fn island_menu(&mut self, ui: &mut egui::Ui, r: egui::Rect) {
+        let resp = ui.interact(r, egui::Id::new("cloud"), egui::Sense::click_and_drag());
+        if resp.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if resp.clicked() {
+            self.open_input();
+        }
+        let tip = if self.mic_on { "Listening. Click to type, drag to move, right-click for more" } else { "Click to ask Glide, drag to move, right-click for more" };
+        resp.on_hover_text(tip).context_menu(|ui| {
+            self.menu_seen = ui.ctx().cumulative_pass_nr();
+            ui.set_min_width(200.0);
+            if ui.button("Ask Glide…").clicked() {
+                self.open_input();
+                ui.close();
+            }
+            if ui.button("Activity").clicked() {
+                self.view = View::Chat;
+                ui.close();
+            }
+            if ui.button(if self.mic_on { "Mute the microphone" } else { "Turn the microphone on" }).clicked() {
+                self.orb_clicked();
+                ui.close();
+            }
+            if ui.button("Settings").clicked() {
+                self.view = View::Settings;
+                ui.close();
+            }
+            if ui.button("Quit Glide").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
     }
 
     /// The task bar: time ring | voice bars | task and step | Voice/Type | Stop.
@@ -1859,8 +2068,12 @@ impl GlideApp {
             msg = format!("Couldn't save keys: {}", keys::redact(&e.to_string()));
         }
         keys::set_global(self.ks.clone());
+        PAUSE_ON_USER.store(self.s.pause_on_user, Ordering::Relaxed);
+        if let Err(e) = crate::autostart::set(self.s.autostart) {
+            msg = format!("Saved, but couldn't change start-up: {e}");
+        }
         self.register_hotkey();
-        self.tts = Tts::new(self.s.tts_engine, self.s.piper_voice.clone(), self.s.tts_rate);
+        self.tts = Tts::from_settings(&self.s);
         self.notice = Some((msg, Instant::now()));
     }
 
@@ -1928,7 +2141,11 @@ impl GlideApp {
                 ui.checkbox(&mut self.s.decision_grounding, "Let it find things on screen when nothing is labelled");
             }
         });
-        card(ui, "Action speed", "How fast the cursor moves and types.", |ui| {
+        card(ui, "Speed", "", |ui| {
+            ui.checkbox(&mut self.s.fast_reasoning, "Fast replies: ask the main model to skip long hidden reasoning");
+            ui.label(RichText::new("Thinking models can take 30 seconds or more per reply otherwise. Glide turns this off by itself for providers that don't support it.").small().color(pal().muted));
+        });
+        card(ui, "Action speed", "How fast the pointer moves and types.", |ui| {
             ui.horizontal(|ui| {
                 for sp in [ActionSpeed::Deliberate, ActionSpeed::Balanced, ActionSpeed::Fast] {
                     let sel = self.s.action_speed == sp;
@@ -2050,25 +2267,74 @@ impl GlideApp {
 
     fn tab_voice(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.s.voice_enabled, "Listen with the microphone (English, runs on this computer)");
-        ui.checkbox(&mut self.s.speak_replies, "Speak progress and replies out loud");
+        ui.checkbox(&mut self.s.speak_replies, "Speak replies out loud");
+        ui.checkbox(&mut self.s.speak_progress, "Also say each step (the mic can't hear you while Glide talks)");
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Voice");
-            egui::ComboBox::from_id_salt("tts").selected_text(match self.s.tts_engine {
-                TtsEngine::Piper => "Natural voice (extra 60 MB download)",
-                TtsEngine::System => "System voice (no download)",
-                TtsEngine::Off => "Off",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.s.tts_engine, TtsEngine::System, "System voice (no download)");
-                ui.selectable_value(&mut self.s.tts_engine, TtsEngine::Piper, "Natural voice (extra 60 MB download)");
-                ui.selectable_value(&mut self.s.tts_engine, TtsEngine::Off, "Off");
+            egui::ComboBox::from_id_salt("tts").width(300.0).selected_text(tts_label(self.s.tts_engine)).show_ui(ui, |ui| {
+                for e in [TtsEngine::Cloud, TtsEngine::Piper, TtsEngine::System, TtsEngine::Off] {
+                    ui.selectable_value(&mut self.s.tts_engine, e, tts_label(e));
+                }
             });
         });
-        if self.s.tts_engine == TtsEngine::Piper {
-            ui.horizontal(|ui| {
-                ui.label("Piper voice");
-                ui.text_edit_singleline(&mut self.s.piper_voice);
-            });
+        match self.s.tts_engine {
+            TtsEngine::Cloud => {
+                ui.label(RichText::new("A modern, natural voice streamed from an OpenAI-compatible speech API (OpenAI, or a local Kokoro server). Costs a fraction of a cent per reply.").small().color(pal().muted));
+                let providers: Vec<(String, String)> = self.s.providers.iter().filter(|p| p.wire == Wire::OpenAi || p.wire == Wire::Gemini).map(|p| (p.id.clone(), p.name.clone())).collect();
+                let gem = self.s.provider(&self.s.cloud_voice_provider).map(|p| p.wire == Wire::Gemini).unwrap_or(false);
+                egui::Grid::new("cloudvoice").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    ui.label("Provider");
+                    let cur = providers.iter().find(|p| p.0 == self.s.cloud_voice_provider).map(|p| p.1.clone()).unwrap_or(self.s.cloud_voice_provider.clone());
+                    egui::ComboBox::from_id_salt("cvp").selected_text(cur).width(220.0).show_ui(ui, |ui| {
+                        for (id, name) in &providers {
+                            if ui.selectable_value(&mut self.s.cloud_voice_provider, id.clone(), name).clicked() {
+                                // sensible model and voice for the new provider
+                                let g = self.s.provider(id).map(|p| p.wire == Wire::Gemini).unwrap_or(false);
+                                self.s.cloud_voice_model = if g { GEMINI_TTS_MODEL.into() } else { "gpt-4o-mini-tts".into() };
+                                self.s.cloud_voice = if g { "Charon".into() } else { "fable".into() };
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Model");
+                    ui.add(egui::TextEdit::singleline(&mut self.s.cloud_voice_model).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Voice");
+                    egui::ComboBox::from_id_salt("cvv").selected_text(self.s.cloud_voice.clone()).width(220.0).show_ui(ui, |ui| {
+                        for (v, d) in if gem { &GEMINI_VOICES[..] } else { &CLOUD_VOICES[..] } {
+                            ui.selectable_value(&mut self.s.cloud_voice, v.to_string(), format!("{v}  ·  {d}"));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Style");
+                    ui.add(egui::TextEdit::multiline(&mut self.s.cloud_voice_style).desired_rows(2).desired_width(320.0));
+                    ui.end_row();
+                });
+                let pid = self.s.cloud_voice_provider.clone();
+                let needs = self.s.provider(&pid).map(|p| p.needs_key).unwrap_or(true);
+                if needs && self.ks.providers.get(&pid).map(|v| v.is_empty()).unwrap_or(true) {
+                    ui.label(RichText::new("This provider has no key yet. Add one in API keys; until then Glide uses the offline voice.").color(WARN));
+                }
+            }
+            TtsEngine::Piper => {
+                ui.label(RichText::new("Runs offline on this computer. Each voice is a one-time download of about 60 MB.").small().color(pal().muted));
+                ui.horizontal(|ui| {
+                    ui.label("Speaker");
+                    let cur = PIPER_VOICES.iter().find(|v| v.0 == self.s.piper_voice).map(|v| v.1.to_string()).unwrap_or(self.s.piper_voice.clone());
+                    egui::ComboBox::from_id_salt("pv").selected_text(cur).width(280.0).show_ui(ui, |ui| {
+                        for (id, d) in PIPER_VOICES {
+                            ui.selectable_value(&mut self.s.piper_voice, id.to_string(), d);
+                        }
+                    });
+                });
+            }
+            _ => {}
+        }
+        if ui.button("Test voice").on_hover_text("Speaks with the voice chosen here").clicked() {
+            self.tts.stop();
+            self.tts = Tts::from_settings(&self.s);
+            self.say_out("Hello, I'm Glide. Systems are online. What can I do for you?");
         }
         ui.add(egui::Slider::new(&mut self.s.tts_rate, 0.6..=1.8).text("speaking speed"));
         ui.add_space(8.0);
@@ -2116,12 +2382,25 @@ impl GlideApp {
         if let Some(e) = &self.hotkey_err {
             ui.label(RichText::new(e).color(WARN));
         }
-        ui.checkbox(&mut self.s.confirm_risky, "Ask before sending, paying, deleting or other hard-to-undo steps");
+        ui.horizontal(|ui| {
+            ui.label("Ask before");
+            egui::ComboBox::from_id_salt("confirm").selected_text(if self.s.confirm_risky { self.s.confirm_level.label() } else { ConfirmLevel::Off.label() }).width(230.0).show_ui(ui, |ui| {
+                for l in [ConfirmLevel::Careful, ConfirmLevel::Money, ConfirmLevel::Off] {
+                    if ui.selectable_label(self.s.confirm_risky && self.s.confirm_level == l || (!self.s.confirm_risky && l == ConfirmLevel::Off), l.label()).clicked() {
+                        self.s.confirm_level = l;
+                        self.s.confirm_risky = l != ConfirmLevel::Off;
+                    }
+                }
+            });
+        });
+        ui.checkbox(&mut self.s.real_mouse, "Move my real mouse pointer to each click (you can watch it work)");
+        ui.checkbox(&mut self.s.pause_on_user, "Pause while I click or type (moving the mouse never pauses it)");
+        ui.checkbox(&mut self.s.autostart, "Start Glide when I sign in (it waits quietly at the top of the screen)");
         ui.checkbox(&mut self.s.use_accessibility, "Read buttons and fields from the screen (fewer screenshots, cheaper)");
         ui.checkbox(&mut self.s.screenshot_only_when_needed, "Send screenshots only when needed");
         ui.checkbox(&mut self.s.allow_shell, "Allow terminal commands");
         if self.s.allow_shell {
-            ui.checkbox(&mut self.s.shell_without_asking, "Run harmless terminal commands without asking");
+            ui.checkbox(&mut self.s.shell_without_asking, "Run harmless terminal commands without asking (risky ones always ask)");
         }
         ui.checkbox(&mut self.s.stream, "Start acting while the plan is still arriving");
         if ui.checkbox(&mut self.overlay_on, "Show Glide's own pointer where it clicks").changed() {
@@ -2286,8 +2565,9 @@ fn heard(text: &str, conf: f32, pending: bool, busy: bool) -> Option<String> {
     let verb = words.iter().take(5).any(|w| VERBS.contains(w));
     let ask = words.first().map(|w| ASKS.contains(w)).unwrap_or(false) && words.len() >= 3;
     if busy {
+        // live mode: while it works, any clear sentence is a correction or the next task
         const LEAD: [&str; 10] = ["no", "wait", "actually", "instead", "use", "try", "also", "then", "not", "make"];
-        if words.first().map(|w| LEAD.contains(w)).unwrap_or(false) || verb {
+        if words.first().map(|w| LEAD.contains(w)).unwrap_or(false) || verb || (words.len() >= 3 && conf >= 0.7) {
             return Some(orig);
         }
         return None;
@@ -2384,18 +2664,13 @@ fn start_watchers(sh: Arc<Shared>, ctx: egui::Context, bg: Sender<Bg>) {
                         }
                         user = true;
                     }
-                    rdev::EventType::KeyPress(_) | rdev::EventType::ButtonPress(_) | rdev::EventType::Wheel { .. } => user = !injected,
-                    rdev::EventType::MouseMove { x, y } => {
-                        if let Some((px, py)) = last_pos {
-                            if !injected && ((x - px).abs() + (y - py).abs()) > 12.0 {
-                                user = true;
-                            }
-                        }
-                        last_pos = Some((x, y));
-                    }
+                    // moving the mouse or scrolling never pauses Glide; a real click or key press does
+                    rdev::EventType::KeyPress(_) | rdev::EventType::ButtonPress(_) => user = !injected,
+                    rdev::EventType::MouseMove { x, y } => last_pos = Some((x, y)),
                     _ => {}
                 }
-                if user && !ours && sh.busy.load(Ordering::Relaxed) && sh.pending_ok.lock().unwrap().is_none() {
+                let _ = last_pos;
+                if user && PAUSE_ON_USER.load(Ordering::Relaxed) && !ours && sh.busy.load(Ordering::Relaxed) && sh.pending_ok.lock().unwrap().is_none() {
                     sh.last_user_input_ms.store(now, Ordering::Relaxed);
                     sh.paused.store(true, Ordering::Relaxed);
                 }
@@ -2773,9 +3048,10 @@ impl eframe::App for GlideApp {
         let card_h = card.as_ref().map(|c| c.height()).unwrap_or(0.0);
         // targets: the cloud's opacity, the main shape (size and how far down), the card and the step list
         let (cloud_t, main_t, main_y_t) = match form {
-            Form::Cloud => (1.0, egui::vec2(CLOUD.x * 0.6, 0.0), CLOUD.y),
-            Form::Chip => (1.0, egui::vec2(self.chip_width(&ctx), CHIP_H), CLOUD.y + 2.0),
-            Form::Hud | Form::Input | Form::Details => (0.0, HUD, 0.0),
+            Form::Cloud => (0.0, ISLAND, 0.0),
+            Form::Chip => (0.0, egui::vec2(self.chip_width(&ctx), CHIP_H), 0.0),
+            Form::Hud => (0.0, egui::vec2(self.work_width(&ctx), ISLAND_WORK_H), 0.0),
+            Form::Input | Form::Details => (0.0, HUD, 0.0),
             Form::Settings => (0.0, SETTINGS, 0.0),
         };
         let panel_t = match form {
@@ -2832,54 +3108,27 @@ impl eframe::App for GlideApp {
             if acl > 0.01 {
                 let cc = egui::pos2(cx, top + CLOUD.y / 2.0);
                 paint_cloud(&p, cc, 1.12, acl, t, lv, self.mic_on, self.tts.speaking.load(Ordering::Relaxed), !self.mic_on && self.mic_error.is_some() && !self.dl_running);
-                if settled && matches!(form, Form::Cloud | Form::Chip) {
-                    let resp = ui.interact(egui::Rect::from_center_size(cc, CLOUD), egui::Id::new("cloud"), egui::Sense::click_and_drag());
-                    if resp.drag_started() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-                    if resp.clicked() {
-                        self.open_input();
-                    }
-                    let tip = if self.mic_on { "Listening. Click to type, drag to move, right-click for more" } else { "Click to ask Glide, drag to move, right-click for more" };
-                    resp.on_hover_text(tip).context_menu(|ui| {
-                        self.menu_seen = ui.ctx().cumulative_pass_nr();
-                        ui.set_min_width(200.0);
-                        if ui.button("Ask Glide…").clicked() {
-                            self.open_input();
-                            ui.close();
-                        }
-                        if ui.button("Activity").clicked() {
-                            self.view = View::Chat;
-                            ui.close();
-                        }
-                        if ui.button(if self.mic_on { "Mute the microphone" } else { "Turn the microphone on" }).clicked() {
-                            self.orb_clicked();
-                            ui.close();
-                        }
-                        if ui.button("Settings").clicked() {
-                            self.view = View::Settings;
-                            ui.close();
-                        }
-                        if ui.button("Quit Glide").clicked() {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                }
             }
             // ---- the main shape
             let body = egui::Rect::from_min_size(egui::pos2(cx - aw / 2.0, top + ay), egui::vec2(aw, ah));
-            if ah > 1.0 {
+            let island = matches!(form, Form::Cloud | Form::Chip | Form::Hud) && ah <= ISLAND_WORK_H + 0.5;
+            if island {
+                paint_island(&p, body, t, self.sh.busy.load(Ordering::SeqCst), card.is_some());
+                if settled && form != Form::Hud {
+                    self.island_menu(ui, body);
+                }
+            } else if ah > 1.0 {
                 let radius = if ah <= HUD.y + 1.0 { (ah / 2.0).min(if form == Form::Chip { ah / 2.0 } else { 24.0 }) } else { 22.0 };
                 paint_body(&p, body, radius);
             }
             // ---- the card under the task bar
-            let card_r = egui::Rect::from_min_size(egui::pos2(cx - HUD.x / 2.0, top + HUD.y + GAP), egui::vec2(HUD.x, ach * ac));
+            let card_r = egui::Rect::from_min_size(egui::pos2(cx - HUD.x / 2.0, top + main_t.y + GAP), egui::vec2(HUD.x, ach * ac));
             if ac > 0.02 && ach > 1.0 {
                 let edge = if matches!(card, Some(Card::Approve(_)) | Some(Card::Waiting(_))) || ac < 1.0 { Some(WARN) } else { None };
                 paint_glass(&p, card_r, 20.0_f32.min(card_r.height() / 2.0), edge);
             }
             // ---- the step list
-            let panel_top = top + HUD.y + GAP + if card.is_some() { card_h + GAP } else { 0.0 };
+            let panel_top = top + main_t.y + GAP + if card.is_some() { card_h + GAP } else { 0.0 };
             let panel_r = egui::Rect::from_min_size(egui::pos2(cx - HUD.x / 2.0, panel_top), egui::vec2(HUD.x, ap));
             if ap > 1.0 {
                 paint_body(&p, panel_r, 20.0_f32.min(ap / 2.0));
@@ -2889,10 +3138,14 @@ impl eframe::App for GlideApp {
                 return;
             }
             match form {
-                Form::Cloud => {}
+                Form::Cloud => self.idle_row(ui, body),
                 Form::Chip => self.chip_row(ui, body),
                 Form::Hud | Form::Input | Form::Details => {
-                    self.hud_row(ui, body, form);
+                    if form == Form::Hud {
+                        self.work_row(ui, body);
+                    } else {
+                        self.hud_row(ui, body, form);
+                    }
                     if let Some(c) = &card {
                         self.card_ui(ui, card_r, c);
                     }
@@ -2911,8 +3164,8 @@ impl eframe::App for GlideApp {
             }
         });
         // keep the timers that shrink it back running
-        if form == Form::Chip {
-            ctx.request_repaint_after(Duration::from_millis(200));
+        if form == Form::Chip || form == Form::Cloud {
+            ctx.request_repaint_after(Duration::from_millis(if self.mic_on { 40 } else { 120 }));
         }
         if self.sh.busy.load(Ordering::SeqCst) || self.mic_on || self.dl_running || self.tts.speaking.load(Ordering::Relaxed) || form == Form::Cloud {
             ctx.request_repaint_after(Duration::from_millis(if form == Form::Cloud && !self.mic_on { 120 } else { 50 }));
