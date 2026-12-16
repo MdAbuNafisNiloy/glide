@@ -55,6 +55,7 @@ small orb waits at the top of your screen.
 
 ## What's new in 0.7.3
 
+- **Starts before you finish talking.** Say "open gmail and write a mail to Sam": Gmail is already opening while you're still saying the rest, and the task picks up that same tab instead of opening another one. Works with Live and with the local recognizer.
 - **Gemini Live is the default voice.** Glide connects to Live at start-up. If Live can't connect (no key, bad model, no network) it falls back to the local recognizer instead of going deaf.
 - **No more frozen desktop.** The island used to redraw as fast as the GPU allowed while working, and nonstop while listening, which made the mouse and the whole screen stutter. Redraws are now capped (about 30 fps while working, 12 fps while listening).
 - **The mouse stays on screen.** Every point the model gives is clamped to the screen, and drawing strokes are kept inside the app's window.

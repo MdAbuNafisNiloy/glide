@@ -668,7 +668,7 @@ fn handle_server_json(
         }
         if let Some(it) = sc["inputTranscription"]["text"].as_str() {
             if !it.trim().is_empty() {
-                emit(LiveEv::Heard(it.trim().to_string()));
+                emit(LiveEv::Heard(it.to_string()));
             }
         }
         if let Some(ot) = sc["outputTranscription"]["text"].as_str() {

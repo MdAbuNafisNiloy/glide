@@ -210,6 +210,113 @@ pub struct Shared {
     pub from_voice: AtomicBool,
     /// persistent on-screen reply card (styled/updated by both user and Glide)
     pub reply: Mutex<ReplyState>,
+    /// something opened while the user was still talking: (what, when, window)
+    pub pre_opened: Mutex<Option<PreOpen>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreOpen {
+    /// normalized URL, or lowercase app name
+    pub key: String,
+    pub at: Instant,
+    pub win: Option<u64>,
+}
+
+/// Act before the user has finished talking. Once a partial transcript
+/// reads "open gmail and ..." (the name is complete because more follows),
+/// open it now; when the full request arrives the open step finds it ready.
+/// Only opening is done this early: it is harmless and it is the slow part.
+pub fn early_open(sh: &Arc<Shared>, partial: &str) {
+    let Some(target) = early_target(partial) else {
+        return;
+    };
+    let key = match &target {
+        Ok(u) => u.clone(),
+        Err(a) => a.to_lowercase(),
+    };
+    {
+        let mut g = sh.pre_opened.lock().unwrap();
+        if g.as_ref().map(|p| p.key == key && p.at.elapsed() < Duration::from_secs(30)).unwrap_or(false) {
+            return;
+        }
+        *g = Some(PreOpen { key: key.clone(), at: Instant::now(), win: None });
+    }
+    crate::log::info(&format!("early open (still listening): {key}"));
+    let sh = sh.clone();
+    std::thread::spawn(move || {
+        let r = match &target {
+            Ok(url) => crate::apps::open_url(url, None).map(|_| ()),
+            Err(app) => match running_app(app) {
+                Some(w) => {
+                    wm::focus(w.id);
+                    Ok(())
+                }
+                None => crate::apps::open_app(app).map(|_| ()),
+            },
+        };
+        if let Err(e) = r {
+            crate::log::warn(&format!("early open failed: {e}"));
+            *sh.pre_opened.lock().unwrap() = None;
+            return;
+        }
+        // note the window it landed in, so the task can pick it up
+        for _ in 0..80 {
+            if let Some(w) = wm::active().filter(|w| w.pid != wm::own_pid()) {
+                let hit = match &target {
+                    Ok(_) => is_browser(&w),
+                    Err(app) => app_matches(&w, &app.to_lowercase()),
+                };
+                if hit {
+                    if let Some(p) = sh.pre_opened.lock().unwrap().as_mut().filter(|p| p.key == key) {
+                        p.win = Some(w.id);
+                    }
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+}
+
+/// What a half-finished request will open: Ok(url) or Err(app name).
+/// None until the name is complete ("open gmail and" yes, "open gma" no).
+fn early_target(partial: &str) -> Option<std::result::Result<String, String>> {
+    let t = local::clean(partial);
+    let t = t.trim();
+    let rest = ["open ", "launch ", "start ", "go to "].iter().find_map(|p| t.strip_prefix(p))?;
+    // the name must be finished: something has to follow it
+    let cut = [" and ", " then ", ", ", " to "].iter().filter_map(|d| rest.find(d)).min()?;
+    let name = rest[..cut].trim();
+    if name.is_empty() || name.split_whitespace().count() > 4 {
+        return None;
+    }
+    match local::parse(&format!("open {name}")) {
+        Some(Local::OpenUrl { url, browser: None }) => Some(Ok(crate::apps::normalize_url(&url))),
+        Some(Local::OpenApp(a)) => Some(Err(a)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod early_tests {
+    use super::*;
+    #[test]
+    fn opens_only_finished_names() {
+        assert_eq!(early_target("open gmail and write a mail to sam"), Some(Ok("https://mail.google.com".into())));
+        assert_eq!(early_target("hey glide open youtube and play"), Some(Ok("https://www.youtube.com".into())));
+        assert_eq!(early_target("open gmail"), None);
+        assert_eq!(early_target("open gma"), None);
+        assert_eq!(early_target("write a mail and open gmail"), None);
+    }
+}
+
+/// The early-opened thing, if it is `key` and recent; it is used up once taken.
+fn take_pre_opened(sh: &Shared, key: &str) -> Option<PreOpen> {
+    let mut g = sh.pre_opened.lock().unwrap();
+    if g.as_ref().map(|p| p.key == key && p.at.elapsed() < Duration::from_secs(30)).unwrap_or(false) {
+        return g.take();
+    }
+    None
 }
 
 /// Result of a voice task that turned out not to be meant for Glide.
@@ -911,19 +1018,38 @@ fn is_browser(w: &Win) -> bool {
 
 /// An app that is already running is brought to the front, not started again:
 /// a second launch means a second window or tab and a confused next step.
-fn open_app_reuse(cx: &mut Ctx, app: &str) -> Result<String> {
+fn app_matches(w: &Win, q: &str) -> bool {
+    // "Google Chrome" vs WM class "google-chrome", "com.github.maoschanz.drawing" vs "drawing"
+    let norm = |x: &str| x.to_lowercase().replace(['-', '_', '.'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let (a, q) = (norm(&w.app), norm(q));
+    !a.is_empty() && !q.is_empty() && (a == q || a.contains(&q) || (a.len() >= 3 && q.contains(&a)))
+}
+
+fn running_app(app: &str) -> Option<Win> {
     let q = app.trim().to_lowercase();
-    if q.len() >= 3 {
-        let running = wm::others().into_iter().find(|w| {
-            let a = w.app.to_lowercase();
-            a == q || a.contains(&q) || (a.len() >= 3 && q.contains(&a))
-        });
-        if let Some(w) = running {
-            wm::focus(w.id);
-            std::thread::sleep(Duration::from_millis(120));
-            cx.emit(Ev::Step(format!("{} is already open", app)));
-            return Ok(format!("{} (already open, brought to front)", w.title));
+    if q.len() < 3 {
+        return None;
+    }
+    wm::others().into_iter().find(|w| app_matches(w, &q))
+}
+
+fn open_app_reuse(cx: &mut Ctx, app: &str) -> Result<String> {
+    // opened while the user was still talking: wait for its window instead of starting it twice
+    if take_pre_opened(&cx.sh, &app.trim().to_lowercase()).is_some() {
+        for _ in 0..60 {
+            if let Some(w) = running_app(app) {
+                wm::focus(w.id);
+                std::thread::sleep(Duration::from_millis(80));
+                return Ok(format!("{} (opened while you were talking)", w.title));
+            }
+            std::thread::sleep(Duration::from_millis(70));
         }
+    }
+    if let Some(w) = running_app(app) {
+        wm::focus(w.id);
+        std::thread::sleep(Duration::from_millis(120));
+        cx.emit(Ev::Step(format!("{} is already open", app)));
+        return Ok(format!("{} (already open, brought to front)", w.title));
     }
     crate::apps::open_app(app)
 }
@@ -932,6 +1058,23 @@ fn open_app_reuse(cx: &mut Ctx, app: &str) -> Result<String> {
 /// same browser tab (ctrl+L, URL, Enter) instead of piling up new tabs.
 fn open_url_reuse(cx: &mut Ctx, url: &str, browser: Option<&str>) -> Result<String> {
     if browser.map(|b| b.trim().is_empty()).unwrap_or(true) {
+        // opened while the user was still talking: that tab is this task's tab
+        if let Some(p) = take_pre_opened(&cx.sh, &crate::apps::normalize_url(url)) {
+            let mut win = p.win;
+            for _ in 0..40 {
+                if win.is_some() {
+                    break;
+                }
+                win = wm::active().filter(is_browser).map(|w| w.id);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if let Some(id) = win {
+                wm::focus(id);
+                cx.web_win = Some(id);
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            return Ok(format!("{url} (opened while you were talking)"));
+        }
         if let Some(id) = cx.web_win {
             if let Some(w) = wm::others().into_iter().find(|w| w.id == id && is_browser(w)) {
                 wm::focus(w.id);

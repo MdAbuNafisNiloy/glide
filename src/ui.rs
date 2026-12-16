@@ -1368,7 +1368,16 @@ impl GlideApp {
                     self.notice = Some((m, Instant::now()));
                 }
                 crate::live::LiveEv::Heard(t) => {
-                    self.partial = t;
+                    // Live sends the transcript in pieces: join them for this turn
+                    self.partial.push_str(&t);
+                    if self.partial.len() > 400 {
+                        let cut = self.partial.len() - 300;
+                        let cut = (cut..self.partial.len()).find(|i| self.partial.is_char_boundary(*i)).unwrap_or(0);
+                        self.partial.drain(..cut);
+                    }
+                    if self.sh.pending_ok.lock().unwrap().is_none() {
+                        agent::early_open(&self.sh, &self.partial);
+                    }
                 }
                 crate::live::LiveEv::AssistantDelta(delta) => {
                     let mut rep = self.sh.reply.lock().unwrap();
@@ -1426,7 +1435,12 @@ impl GlideApp {
                     continue;
                 }
                 match h {
-                    stt::Heard::Partial(p) => self.partial = p,
+                    stt::Heard::Partial(p) => {
+                        self.partial = p;
+                        if self.sh.pending_ok.lock().unwrap().is_none() {
+                            agent::early_open(&self.sh, &self.partial);
+                        }
+                    }
                     stt::Heard::Final(f, conf) => {
                         self.partial.clear();
                         finals.push((f, conf));
