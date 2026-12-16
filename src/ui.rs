@@ -629,6 +629,8 @@ pub struct GlideApp {
     live_reply_open: bool,
     /// what Live said this turn (log only, never shown)
     live_said: String,
+    /// Live dropped: try to reconnect at this time
+    live_retry_at: Option<Instant>,
     ctx: egui::Context,
 }
 
@@ -732,6 +734,7 @@ impl GlideApp {
             live_status: String::new(),
             live_reply_open: false,
             live_said: String::new(),
+            live_retry_at: None,
             ctx: cc.egui_ctx.clone(),
             s,
         };
@@ -780,6 +783,9 @@ impl GlideApp {
 
     /// Live couldn't start or dropped: go back to the local recognizer so Glide never goes deaf.
     fn live_fallback(&mut self) {
+        if self.s.live_enabled {
+            self.live_retry_at = Some(Instant::now() + Duration::from_secs(15));
+        }
         if self.s.voice_enabled && !self.mic_on && stt::ready_for(&self.s).is_ok() {
             crate::log::info("live unavailable: listening with the local recognizer");
             self.set_mic(true);
@@ -1092,6 +1098,10 @@ impl GlideApp {
                         rep.set_text(msg);
                     }
                     self.live_fallback();
+                    // couldn't even start (no key, no network): try again much later
+                    if self.live_retry_at.is_some() {
+                        self.live_retry_at = Some(Instant::now() + Duration::from_secs(60));
+                    }
                 }
             }
         } else {
@@ -1100,9 +1110,11 @@ impl GlideApp {
             }
             self.live_status.clear();
             self.live_reply_open = false;
-            self.s.live_enabled = false;
-            let _ = self.s.save();
-            self.notice = Some(("Gemini Live stopped".into(), Instant::now()));
+            // only until Glide restarts: Live stays the default ear (a stray
+            // "stop live" or a click must not leave the user on the weak local
+            // recognizer for good)
+            self.live_retry_at = None;
+            self.notice = Some(("Gemini Live paused".into(), Instant::now()));
             if self.s.voice_enabled && !self.mic_on && stt::ready_for(&self.s).is_ok() {
                 self.set_mic(true);
             }
@@ -1601,7 +1613,7 @@ impl GlideApp {
                 let hot = self.follow_up_until.map(|t| Instant::now() < t).unwrap_or(false);
                 return Some((0, if hot { "Listening (follow-up)".into() } else { "Say \"Hey Glide\"".into() }));
             }
-            return Some((0, "Listening".into()));
+            return Some((0, if self.s.live_enabled { "Local mic · Live offline".into() } else { "Listening".into() }));
         }
         None
     }
@@ -3938,6 +3950,11 @@ impl eframe::App for GlideApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump();
+        if self.live.is_none() && self.live_retry_at.is_some_and(|t| Instant::now() >= t) && !self.sh.busy.load(Ordering::SeqCst) {
+            self.live_retry_at = None;
+            crate::log::info("live: reconnecting");
+            self.set_live(true);
+        }
         PANEL_FOCUSED.store(ctx.input(|i| i.focused), Ordering::Relaxed);
         PANEL_HOVERED.store(ctx.input(|i| i.pointer.has_pointer()), Ordering::Relaxed);
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::V)) {

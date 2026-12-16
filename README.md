@@ -53,6 +53,10 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.8.2
+
+- **Gemini Live stays on.** Stopping Live (the island's stop button, the menu, or the words "stop live") used to switch it off for good, and Glide fell back to the small offline recognizer, which mishears a lot ("delete the unsaved files" became "remove that are out on sept files"). Stopping now lasts only until Glide restarts, a dropped connection reconnects by itself after 15 s, and the island says "Local mic · Live offline" whenever the offline recognizer is the one listening. Updating switches Live back on.
+
 ## What's new in 0.8.1
 
 - **Gemini Live does the quick steps itself.** Live is always connected and sees the screen twice a second, so clicking a button, typing into a field, pressing keys, scrolling or a short drawing happens right away. It points on the 0-1000 grid, Glide converts that to exact pixels, and Live checks the next frames. The planner model only gets big jobs (several apps, long forms, more than ~10 steps).
