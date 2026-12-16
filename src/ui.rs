@@ -2836,7 +2836,7 @@ impl GlideApp {
                 });
                 ui.end_row();
                 ui.label("Screen FPS");
-                ui.add(egui::Slider::new(&mut self.s.live_video_fps, 0.5..=2.0).suffix(" fps"));
+                ui.add(egui::Slider::new(&mut self.s.live_video_fps, 0.5..=3.0).suffix(" fps"));
                 ui.end_row();
             });
             if ui.checkbox(&mut self.s.live_screen_share, "Stream desktop frames to Live when screen pixels change").changed() {

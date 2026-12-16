@@ -53,6 +53,20 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.8.0: a new working method
+
+Hear → Gate → See → Plan once → Ground → Act → Check.
+
+- **Plans the whole task in one go.** The main model now writes the full plan at once, including steps on screens that haven't appeared yet ("click Compose", "click To"). It is only asked again when a step fails, at most 8 times per task. Before, it was asked again after nearly every step.
+- **Sees the screen properly.** The planner gets the active window at native resolution with every button and field drawn as a numbered box, plus the same numbered list as text.
+- **Finds things fast.** A named target is matched against the window's elements (0 ms). Glide waits for it while the page is still loading, then takes one look at the numbered screenshot (one cheap decision call), then searches a grid as a last resort.
+- **Waits for the screen, not the clock.** After a click or an open, Glide waits until the screen stops changing instead of a fixed 0.6–4 s sleep.
+- **Never goes in circles.** A step that already ran in two earlier rounds on the same window is blocked, and the model has to try something else. After two such blocks the task stops with a clear message.
+- **Follow-ups just work.** For 10 s after a task, what you say next skips the noise check ("make it bigger", "the second one").
+- **Live sees more.** Its screen video is now 2 fps at 1024 px. It uses that only to understand you; it never clicks.
+- **Every task logs where its time went** (planning, finding, acting, number of calls).
+- **`glide bench`** runs five everyday tasks (or yours) and prints time, number of model calls and cost for each, saved to `bench.txt`, so every change can be measured.
+
 ## What's new in 0.7.4
 
 - **Live is the ears, Glide does the work.** Gemini Live used to click by guessing pixel positions from a blurry 768-pixel picture of your screen it got once a second, with no checking, so it clicked off screen and typed the same thing three times. Live now only listens and filters. Every computer request goes to Glide's own engine, which clicks real buttons by id, reuses open apps, opens things while you're still talking, and checks each step.

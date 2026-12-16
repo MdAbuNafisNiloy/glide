@@ -321,6 +321,67 @@ pub fn diff(a: &Tiles, b: &Tiles) -> Option<((u32, u32, u32, u32), f32)> {
     Some(((x, y, w, h), n as f32 / (a.cols * a.rows) as f32))
 }
 
+/// Two screenshots are "calm" when at most a few tiles differ (a blinking
+/// caret or Glide's own pointer is not the page still loading).
+pub fn calm(a: &Tiles, b: &Tiles) -> bool {
+    match diff(a, b) {
+        None => true,
+        Some((_, frac)) => frac * (b.cols * b.rows) as f32 <= 6.0,
+    }
+}
+
+/// Wait until the screen stops changing, instead of sleeping a fixed time.
+/// Returns the last frame (so the caller can reuse it) and whether anything
+/// changed while waiting. Waits at least `min_ms`, at most `max_ms`.
+pub fn settle(min_ms: u64, max_ms: u64, stopped: &dyn Fn() -> bool) -> (Option<Frame>, bool) {
+    let t0 = std::time::Instant::now();
+    let mut prev: Option<Tiles> = None;
+    let mut changed = false;
+    loop {
+        let Ok(f) = capture() else {
+            std::thread::sleep(std::time::Duration::from_millis(min_ms.min(max_ms)));
+            return (None, false);
+        };
+        let t = tiles(&f);
+        if let Some(p) = &prev {
+            if calm(p, &t) {
+                if t0.elapsed().as_millis() as u64 >= min_ms {
+                    return (Some(f), changed);
+                }
+            } else {
+                changed = true;
+            }
+        }
+        if t0.elapsed().as_millis() as u64 >= max_ms || stopped() {
+            return (Some(f), changed);
+        }
+        prev = Some(t);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    fn frame(w: u32, h: u32, fill: u8) -> Frame {
+        Frame { w, h, rgba: vec![fill; (w * h * 4) as usize] }
+    }
+    #[test]
+    fn calm_ignores_a_caret_but_not_a_page() {
+        let a = frame(480, 480, 10);
+        let mut caret = frame(480, 480, 10);
+        for y in 100..118 {
+            for x in 100..103 {
+                let i = ((y * 480 + x) * 4) as usize;
+                caret.rgba[i] = 250;
+            }
+        }
+        assert!(calm(&tiles(&a), &tiles(&a)));
+        assert!(calm(&tiles(&a), &tiles(&caret)));
+        assert!(!calm(&tiles(&a), &tiles(&frame(480, 480, 200))));
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::Frame;

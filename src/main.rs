@@ -36,6 +36,7 @@ const HELP: &str = "Glide - voice computer use
 Usage:
   glide                     open the Glide panel (default)
   glide run \"<task>\"        do a task from the terminal and print what happens
+  glide bench [\"<task>\"…]   run the standard tasks (or yours) and print time, calls and cost
   glide shot <file.png>     save a screenshot
   glide windows             list open windows
   glide elements            list buttons and fields in the active window
@@ -72,6 +73,7 @@ fn main() {
     let r = match args.first().map(|s| s.as_str()) {
         None => gui(),
         Some("run") => run_cli(&args[1..].join(" ")),
+        Some("bench") => bench(&args[1..]),
         Some("shot") => {
             let f = screen::capture();
             f.and_then(|f| screen::save_png(&f, std::path::Path::new(args.get(1).map(|s| s.as_str()).unwrap_or("glide-shot.png"))))
@@ -224,6 +226,71 @@ fn run_cli(task: &str) -> Result<()> {
     if task.trim().is_empty() {
         anyhow::bail!("give a task, e.g. glide run \"open firefox\"");
     }
+    let o = run_task(task)?;
+    eprintln!(
+        "this task: {:.1}s, main {} calls ${:.5}, decision {} calls ${:.5}",
+        o.secs, o.main_calls, o.main_cost, o.dec_calls, o.dec_cost
+    );
+    Ok(())
+}
+
+struct RunOut {
+    ok: bool,
+    msg: String,
+    secs: f32,
+    main_calls: u64,
+    main_cost: f64,
+    dec_calls: u64,
+    dec_cost: f64,
+}
+
+/// The standard bench: everyday tasks that don't send, buy or delete anything.
+const BENCH: [&str; 5] = [
+    "open the text editor and type hello from glide",
+    "open youtube and play lofi hip hop",
+    "open gmail and start a new email to test@example.com with the subject bench test",
+    "open settings and go to the display page",
+    "open a drawing app and draw a simple house",
+];
+
+/// Run tasks one after another and print how fast and how well each went.
+fn bench(args: &[String]) -> Result<()> {
+    let tasks: Vec<String> = if args.is_empty() { BENCH.iter().map(|t| t.to_string()).collect() } else { args.to_vec() };
+    let mut rows = vec![];
+    for (i, t) in tasks.iter().enumerate() {
+        eprintln!("\n== {}/{}: {t}", i + 1, tasks.len());
+        let o = run_task(t)?;
+        rows.push((t.clone(), o));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    let mut out = String::from("\n  ok  time    plans  checks  cost      task\n");
+    let (mut tt, mut tc, mut okn) = (0.0f32, 0.0f64, 0);
+    for (t, o) in &rows {
+        out.push_str(&format!(
+            "  {}  {:>5.1}s  {:>5}  {:>6}  ${:<7.4}  {}  ({})\n",
+            if o.ok { "✓" } else { "✗" },
+            o.secs,
+            o.main_calls,
+            o.dec_calls,
+            o.main_cost + o.dec_cost,
+            t,
+            plan::clip(&o.msg, 50)
+        ));
+        tt += o.secs;
+        tc += o.main_cost + o.dec_cost;
+        okn += o.ok as usize;
+    }
+    out.push_str(&format!("  {okn}/{} done, {:.1}s total, ${:.4} total\n", rows.len(), tt, tc));
+    println!("{out}");
+    let path = config::data_dir().join("bench.txt");
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let prev = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::write(&path, format!("{prev}\n# {stamp} glide {}{out}", env!("CARGO_PKG_VERSION")));
+    eprintln!("saved to {}", path.display());
+    Ok(())
+}
+
+fn run_task(task: &str) -> Result<RunOut> {
     let s = config::Settings::load();
     keys::set_global(keys::KeyStore::load());
     let sh = Arc::new(agent::Shared::default());
@@ -231,6 +298,7 @@ fn run_cli(task: &str) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     agent::spawn(s, sh.clone(), tx, Arc::new(|| {}), task.to_string());
     let t0 = std::time::Instant::now();
+    let mut result = (false, String::from("no result"));
     loop {
         if let Some(q) = sh.pending_ok.lock().unwrap().clone() {
             if sh.ok_answer.lock().unwrap().is_none() {
@@ -258,10 +326,12 @@ fn run_cli(task: &str) -> Result<()> {
                 agent::Ev::LiveToggle(on) => eprintln!("[{:>5.1}s] live mode: {}", t0.elapsed().as_secs_f32(), if on { "on" } else { "off" }),
                 agent::Ev::Done(s) => {
                     println!("[{:>5.1}s] done: {s}", t0.elapsed().as_secs_f32());
+                    result = (s != "Stopped", s);
                     break;
                 }
                 agent::Ev::Error(e) => {
                     println!("[{:>5.1}s] error: {e}", t0.elapsed().as_secs_f32());
+                    result = (false, e);
                     break;
                 }
             },
@@ -271,11 +341,15 @@ fn run_cli(task: &str) -> Result<()> {
     }
     let (tm, td, km, kd) = usage::snapshot();
     let _ = (tm, td);
-    eprintln!(
-        "usage this task: main {} calls {} in / {} out tok ${:.5}; decision {} calls {} in tok ${:.5}",
-        km.calls, km.input, km.output, km.cost, kd.calls, kd.input, kd.cost
-    );
-    Ok(())
+    Ok(RunOut {
+        ok: result.0,
+        msg: result.1,
+        secs: t0.elapsed().as_secs_f32(),
+        main_calls: km.calls as u64,
+        main_cost: km.cost,
+        dec_calls: kd.calls as u64,
+        dec_cost: kd.cost,
+    })
 }
 
 fn listen() -> Result<()> {

@@ -212,6 +212,8 @@ pub struct Shared {
     pub reply: Mutex<ReplyState>,
     /// something opened while the user was still talking: (what, when, window)
     pub pre_opened: Mutex<Option<PreOpen>>,
+    /// when the last task ended (ms): a follow-up right after needs no "was this for me?" check
+    pub last_end_ms: AtomicU64,
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +336,37 @@ struct Ctx {
     last_said: std::sync::Mutex<String>,
     /// browser window this task already opened a page in: later pages reuse its tab
     web_win: Option<u64>,
+    stats: Stats,
+}
+
+/// Where a task's time went, written to the log when it ends.
+#[derive(Default)]
+struct Stats {
+    plan_ms: AtomicU64,
+    plan_calls: AtomicU64,
+    ground_ms: AtomicU64,
+    ground_calls: AtomicU64,
+    act_ms: AtomicU64,
+    steps: AtomicU64,
+}
+
+impl Stats {
+    fn add(c: &AtomicU64, v: u64) {
+        c.fetch_add(v, Ordering::Relaxed);
+    }
+    fn line(&self, total: Duration) -> String {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        format!(
+            "time {:.1}s: plan {:.1}s ({} calls), ground {:.1}s ({} calls), act {:.1}s ({} steps)",
+            total.as_secs_f32(),
+            g(&self.plan_ms) as f32 / 1000.0,
+            g(&self.plan_calls),
+            g(&self.ground_ms) as f32 / 1000.0,
+            g(&self.ground_calls),
+            g(&self.act_ms) as f32 / 1000.0,
+            g(&self.steps)
+        )
+    }
 }
 
 impl Ctx {
@@ -390,6 +423,12 @@ Actions (coords use the element/image space; numbered tags [id] in screenshots m
 {"do":"note","text":"Click here","x":1,"y":2}  {"do":"wait","ms":300}  {"do":"look"}
 Put "expect":"<what should be visible>" ONLY on app/page transitions (like open or submit), NOT between burst clicks/drags/strokes.
 Add "risky":"<why>" only for paying, buying, deleting or sending a message.
+HOW TO WORK (fast and right):
+1. Plan the WHOLE task in this one reply, including steps on screens you can't see yet. Name those targets by their visible label ({"do":"click","target":"Compose"}, {"do":"click","target":"To"}); Glide waits for each to appear and finds it. You get called again only if a step fails.
+2. Targets: use the numbered box id when the element is on screen now, else "target" with its label. Raw x,y ONLY for drawing/canvas or when there is no element.
+3. Prefer keyboard shortcuts and URLs over clicking through menus (Gmail compose: open https://mail.google.com/mail/?view=cm&to=<addr>&su=<subject>&body=<text>).
+4. Set done:true when the plan you send finishes the task. Set done:false only when you truly need to see the result before going on.
+5. Never repeat a step that already failed or did nothing: try a different way or stop and say why.
 Rules: Plan up to 50 burst steps in one reply (use comma-separated keys or "repeat" for 300+ actions/min in games like 2048 or scrubbing)! Use "output" to display/reformat/resize/recolor/underline/clear your own on-screen reply card or scoreboard. Use "wait_visual" to pause a video or wait for a visual event. For drawing tasks, open the drawing app first (done:false), then on the next turn draw the WHOLE picture in one burst using multiple "stroke" actions. Never set done:true until EVERY part of the user's request is actually complete. Prefer read/clipboard/open/URLs/shortcuts/window over menus. To play a song or video: open https://www.youtube.com/results?search_query=<words>&sp=EgIQAQ%3D%3D (videos only), click the FIRST video result, then done:true. Take the first reasonable match; never re-search, re-check or switch tracks once something plays. Keep "say" null unless something needs the user's attention. Never type passwords or touch lock screens."##;
 
 pub fn system_prompt(s: &Settings) -> String {
@@ -423,8 +462,9 @@ pub fn spawn(s: Settings, sh: Arc<Shared>, tx: Sender<Ev>, notify: Notify, goal:
         let earcons = s.earcons;
         let result = match Input::new(speed) {
             Ok(input) => {
-                let mut cx = Ctx { s, sh: sh.clone(), tx: tx.clone(), notify: notify.clone(), input, last_said: Default::default(), web_win: None };
+                let mut cx = Ctx { s, sh: sh.clone(), tx: tx.clone(), notify: notify.clone(), input, last_said: Default::default(), web_win: None, stats: Stats::default() };
                 crate::log::info(&format!("start: {goal}"));
+                let t_task = Instant::now();
                 // a panic must end the task, not leave Glide "working" forever
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut cx, &goal))).unwrap_or_else(|p| {
                     let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
@@ -433,6 +473,10 @@ pub fn spawn(s: Settings, sh: Arc<Shared>, tx: Sender<Ev>, notify: Notify, goal:
                 });
                 // never leave a mouse button held down after a task
                 cx.input.release_left();
+                crate::log::info(&format!("  {}", cx.stats.line(t_task.elapsed())));
+                if !matches!(&r, Ok(m) if m == IGNORED) {
+                    sh.last_end_ms.store(crate::input::now_ms(), Ordering::SeqCst);
+                }
                 r
             }
             Err(e) => Err(e),
@@ -507,7 +551,11 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
     // whatever app sounds like background chatter)
     let voice = cx.sh.from_voice.load(Ordering::SeqCst);
     let mut routed = false;
-    if voice && decision::enabled(&cx.s) && !is_obvious_computer_task(goal) {
+    let follow_up = crate::input::now_ms().saturating_sub(cx.sh.last_end_ms.load(Ordering::SeqCst)) < 10_000;
+    if follow_up && voice {
+        crate::log::info("follow-up right after a task: no noise check");
+    }
+    if voice && !follow_up && decision::enabled(&cx.s) && !is_obvious_computer_task(goal) {
         let choices = vec![
             ("computer".into(), "a clear request to operate this computer: open, click, type, play, search, write".into()),
             ("knowledge".into(), "a question or small talk clearly said to the assistant".into()),
@@ -610,7 +658,7 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
                 if cx.stopped() {
                     return Ok("Stopped".into());
                 }
-                match exec(cx, a, &mut cur, &mut stale, &mut typed_before, goal, &mut rlog) {
+                match exec_timed(cx, a, &mut cur, &mut stale, &mut typed_before, goal, &mut rlog) {
                     Ok(Flow::Next) => {}
                     Ok(Flow::Replan(_)) | Err(_) => {
                         ok = false;
@@ -1026,7 +1074,9 @@ fn wait_new_window(cx: &Ctx, before: Option<u64>) {
                 continue;
             }
             if Some(w.id) != before || (t0.elapsed() > Duration::from_millis(90) && w.title != title0) {
-                std::thread::sleep(Duration::from_millis(65)); // let it paint
+                // let it finish painting: return as soon as the screen is still
+                let stop = || cx.stopped();
+                let _ = screen::settle(80, 1500, &stop);
                 return;
             }
         }
@@ -1282,6 +1332,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
     let mut empty_rounds = 0u32;
     let mut markup_rounds = 0u32;
     let mut drawing_rounds = 0u32;
+    let mut guard = LoopGuard::default();
     let is_stroke = |a: &Action| matches!(a.kind.as_str(), "stroke" | "drag");
     let recent: Vec<String> = cx
         .sh
@@ -1303,8 +1354,12 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
         if cx.s.daily_budget_usd > 0.0 && crate::usage::today_cost() >= cx.s.daily_budget_usd {
             return Err(anyhow!("Today's budget of ${:.2} is used up.", cx.s.daily_budget_usd));
         }
-        if main_calls >= cx.s.max_steps.max(4) {
-            return Err(anyhow!("Stopped after {main_calls} tries without finishing, to save calls. Try a more specific request."));
+        // plan-once: a task that needs more than 8 plans is going nowhere
+        if main_calls >= 8 {
+            return Err(anyhow!("I tried 8 plans and couldn't finish this. Tell me more precisely what you want."));
+        }
+        if guard.trips >= 2 {
+            return Err(anyhow!("I was going in circles, so I stopped. Tell me how you'd like me to do it."));
         }
         take_steering(cx, &mut notes);
         let strokes_at_start = executed_actions.iter().filter(|a| is_stroke(a)).count();
@@ -1353,7 +1408,14 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
                     }
                 }
                 _ => {
-                    image = img_of(cx, &probe, cx.s.screenshot_max_width);
+                    // the active window at native resolution, every element numbered on it
+                    match window_som(&probe) {
+                        Some((img, _, (wx, wy, cs))) if probe.win.is_some() => {
+                            probe.crop = Some((wx, wy, cs));
+                            image = Some(img);
+                        }
+                        _ => image = img_of(cx, &probe, cx.s.screenshot_max_width),
+                    }
                     if let Some(f) = &probe.frame {
                         last_sent = Some(screen::tiles(f));
                     }
@@ -1397,6 +1459,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
         cx.emit(Ev::Status("Planning".into()));
         cx.sh.overlay.lock().unwrap().thinking = true;
         main_calls += 1;
+        let t_plan = Instant::now();
         let (stx, srx) = channel::<Stream>();
         let s2 = cx.s.clone();
         let sh2 = cx.sh.clone();
@@ -1447,8 +1510,14 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
                         continue;
                     }
                     cx.sh.overlay.lock().unwrap().thinking = false;
-                    match exec(cx, &a, &mut current, &mut stale, &mut typed_before, goal, &mut log) {
+                    let sg = action_sig(&a, &current);
+                    if let Some(why) = guard.check(sg.as_deref(), main_calls, &a) {
+                        broke = Some(why);
+                        continue;
+                    }
+                    match exec_timed(cx, &a, &mut current, &mut stale, &mut typed_before, goal, &mut log) {
                         Ok(Flow::Next) => {
+                            guard.record(sg.as_deref(), main_calls);
                             executed_actions.push(a);
                             executed += 1;
                             steps += 1;
@@ -1466,6 +1535,8 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
                     }
                 }
                 Stream::End(r) => {
+                    Stats::add(&cx.stats.plan_ms, t_plan.elapsed().as_millis() as u64);
+                    Stats::add(&cx.stats.plan_calls, 1);
                     match r {
                         Ok((t, u)) => {
                             crate::usage::record(false, u);
@@ -1522,8 +1593,14 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
                     }
                 }
                 let _ = idx;
-                match exec(cx, &a_run, &mut current, &mut stale, &mut typed_before, goal, &mut log) {
+                let sg = action_sig(&a_run, &current);
+                if let Some(why) = guard.check(sg.as_deref(), main_calls, &a_run) {
+                    broke = Some(why);
+                    break;
+                }
+                match exec_timed(cx, &a_run, &mut current, &mut stale, &mut typed_before, goal, &mut log) {
                     Ok(Flow::Next) => {
+                        guard.record(sg.as_deref(), main_calls);
                         executed_actions.push(a.clone());
                         executed += 1;
                         steps += 1;
@@ -1651,6 +1728,96 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
             pre_obs = Some(o);
         }
         notes = already.to_string();
+    }
+}
+
+/// What makes two steps "the same step": the action, its target and the window it ran in.
+/// Bursty actions (strokes, repeated keys, waits) are meant to repeat and have none.
+fn action_sig(a: &Action, o: &Obs) -> Option<String> {
+    if matches!(a.kind.as_str(), "stroke" | "drag" | "wait" | "wait_visual" | "look" | "read" | "output" | "note") || a.repeat.unwrap_or(1) > 1 {
+        return None;
+    }
+    let win = o.win.as_ref().map(|w| plan::clip(&w.title, 40)).unwrap_or_default();
+    let xy = match (a.x, a.y) {
+        (Some(x), Some(y)) => format!("{},{}", (x / 25.0).round(), (y / 25.0).round()),
+        _ => String::new(),
+    };
+    Some(format!(
+        "{}|{:?}|{}|{}|{}|{}|{}|{}|{}",
+        a.kind,
+        a.id,
+        a.target.as_deref().unwrap_or("").to_lowercase(),
+        a.text.as_deref().unwrap_or(""),
+        a.keys.as_deref().unwrap_or(""),
+        a.url.as_deref().or(a.app.as_deref()).unwrap_or(""),
+        xy,
+        win,
+        ""
+    ))
+}
+
+/// Stops the plan-run-plan loop from doing the same thing over and over
+/// (it typed one URL three times into the same box).
+#[derive(Default)]
+struct LoopGuard {
+    /// signature -> (rounds it ran in, last round)
+    seen: std::collections::HashMap<String, (u32, u32)>,
+    trips: u32,
+}
+
+impl LoopGuard {
+    /// A step that already ran in two earlier rounds may not run again.
+    fn check(&mut self, sig: Option<&str>, round: u32, a: &Action) -> Option<String> {
+        let sig = sig?;
+        match self.seen.get(sig) {
+            Some(&(n, last)) if n >= 2 && last != round => {
+                self.trips += 1;
+                crate::log::info(&format!("  loop guard: \"{}\" already ran {n} times", plan::clip(&a.describe(), 80)));
+                Some(format!(
+                    "You already did \"{}\" in two earlier tries and the task still isn't done, so it doesn't work. Don't do it again: try a different way, or set done:true and say what is in the way.",
+                    a.describe()
+                ))
+            }
+            _ => None,
+        }
+    }
+    fn record(&mut self, sig: Option<&str>, round: u32) {
+        let Some(sig) = sig else { return };
+        let e = self.seen.entry(sig.to_string()).or_insert((0, u32::MAX));
+        if e.1 != round {
+            e.0 += 1;
+            e.1 = round;
+        }
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    fn obs() -> Obs {
+        Obs { win: None, elems: vec![], frame: None, tiles: None, scale: 1.0, screen: (1440, 810), crop: None }
+    }
+    #[test]
+    fn third_identical_step_is_blocked() {
+        let a: Action = serde_json::from_str(r#"{"do":"type","text":"https://kleki.com","enter":true}"#).unwrap();
+        let o = obs();
+        let sg = action_sig(&a, &o);
+        let mut g = LoopGuard::default();
+        for round in 1..=2 {
+            assert!(g.check(sg.as_deref(), round, &a).is_none());
+            g.record(sg.as_deref(), round);
+        }
+        // the same step again in the same round is fine (a burst), a third round is not
+        assert!(g.check(sg.as_deref(), 2, &a).is_none());
+        assert!(g.check(sg.as_deref(), 3, &a).is_some());
+        assert_eq!(g.trips, 1);
+    }
+    #[test]
+    fn strokes_and_repeats_never_trip() {
+        let s: Action = serde_json::from_str(r#"{"do":"stroke","points":[[1,2],[3,4]]}"#).unwrap();
+        let k: Action = serde_json::from_str(r#"{"do":"key","keys":"left","repeat":6}"#).unwrap();
+        assert!(action_sig(&s, &obs()).is_none());
+        assert!(action_sig(&k, &obs()).is_none());
     }
 }
 
@@ -1902,14 +2069,22 @@ fn batch_resolve_targets(cx: &Ctx, actions: &[Action], o: &Obs) -> std::collecti
 /// Find an element for a label: role-aware local match (with brief loading retry),
 /// then Decision API over elements, then 2-round labeled 4x4 grid grounding.
 fn resolve_target(cx: &Ctx, label: &str, o: &mut Obs) -> Option<(i32, i32, String)> {
-    for attempt in 0..3 {
-        if attempt > 0 {
-            if cx.stopped() {
-                return None;
-            }
-            a11y::invalidate();
-            std::thread::sleep(Duration::from_millis(300));
-        }
+    let t = Instant::now();
+    let r = resolve_target_inner(cx, label, o);
+    Stats::add(&cx.stats.ground_ms, t.elapsed().as_millis() as u64);
+    Stats::add(&cx.stats.ground_calls, 1);
+    if r.is_none() {
+        crate::log::info(&format!("  not found: \"{}\" ({} ms)", plan::clip(label, 60), t.elapsed().as_millis()));
+    }
+    r
+}
+
+fn resolve_target_inner(cx: &Ctx, label: &str, o: &mut Obs) -> Option<(i32, i32, String)> {
+    // A step planned ahead names something that may not be there yet (the page
+    // is still loading): look again each time the screen changes, up to ~1.6 s,
+    // and stop early once the screen is still and the element just isn't there.
+    let t0 = Instant::now();
+    loop {
         let fresh = observe_fast(cx);
         o.elems = fresh.elems;
         o.win = fresh.win;
@@ -1917,10 +2092,15 @@ fn resolve_target(cx: &Ctx, label: &str, o: &mut Obs) -> Option<(i32, i32, Strin
             let (x, y) = e.center();
             return Some((x, y, e.name.clone()));
         }
-        // Only retry immediately if the window has very few elements (still loading)
-        if o.elems.len() >= 6 {
+        if cx.stopped() || t0.elapsed() > Duration::from_millis(1600) {
             break;
         }
+        let stop = || cx.stopped();
+        let (_, changed) = screen::settle(120, 450, &stop);
+        if !changed && o.elems.len() >= 6 {
+            break;
+        }
+        a11y::invalidate();
     }
     if !decision::enabled(&cx.s) {
         return None;
@@ -1938,10 +2118,62 @@ fn resolve_target(cx: &Ctx, label: &str, o: &mut Obs) -> Option<(i32, i32, Strin
             }
         }
     }
+    // one look at the screen with every element numbered on it
+    if decision::sees_images(&cx.s) && !o.elems.is_empty() {
+        if let Some(p) = som_ground(cx, label, o) {
+            return Some(p);
+        }
+    }
     if cx.s.decision_grounding && decision::sees_images(&cx.s) {
         return grid_ground(cx, label).map(|(x, y)| (x, y, label.to_string()));
     }
     None
+}
+
+/// Find `label` on a native-resolution screenshot of the active window with
+/// each accessible element drawn as a numbered box: one cheap decision call.
+fn som_ground(cx: &Ctx, label: &str, o: &Obs) -> Option<(i32, i32, String)> {
+    let (img, shown, _) = window_som(o)?;
+    let mut choices: Vec<(String, String)> = shown.iter().map(|e| (e.id.to_string(), format!("box {} ({})", e.id, plan::clip(&e.name, 30)))).collect();
+    choices.push(("none".into(), "not in any numbered box".into()));
+    let a = decision::decide(&cx.s, &format!("Find on screen: {label}"), Some(&img), &[Q::pick("box", format!("Which numbered box is \"{label}\"?"), choices)]).ok()?;
+    if a[0].pick == "none" || a[0].confidence < 0.5 {
+        return None;
+    }
+    let e = o.elems.iter().find(|e| e.id.to_string() == a[0].pick)?;
+    let (x, y) = e.center();
+    Some((x, y, e.name.clone()))
+}
+
+/// The active window (or whole screen) at native resolution with numbered
+/// element boxes, plus the elements that are inside it.
+fn window_som(o: &Obs) -> Option<(ImageData, Vec<Elem>, (u32, u32, f64))> {
+    let f = screen::capture().ok()?;
+    let (wx, wy, ww, wh) = match o.win.as_ref().map(|w| w.rect) {
+        Some((x, y, w, h)) if w > 80 && h > 80 => (x.max(0) as u32, y.max(0) as u32, w as u32, h as u32),
+        _ => (0, 0, f.w, f.h),
+    };
+    let ww = ww.min(f.w.saturating_sub(wx)).max(1);
+    let wh = wh.min(f.h.saturating_sub(wy)).max(1);
+    let mut rgba = Vec::with_capacity((ww * wh * 4) as usize);
+    for row in wy..wy + wh {
+        let st = ((row * f.w + wx) * 4) as usize;
+        rgba.extend_from_slice(&f.rgba[st..st + (ww * 4) as usize]);
+    }
+    let crop = screen::Frame { w: ww, h: wh, rgba };
+    let shown: Vec<Elem> = o
+        .elems
+        .iter()
+        .filter(|e| e.x >= wx as i32 && e.y >= wy as i32 && e.x < (wx + ww) as i32 && e.y < (wy + wh) as i32)
+        .map(|e| {
+            let mut e = e.clone();
+            e.x -= wx as i32;
+            e.y -= wy as i32;
+            e
+        })
+        .collect();
+    let (img, scale) = screen::encode_som(&crop, &shown, 1600, 72).ok()?;
+    Some((img, shown, (wx, wy, scale)))
 }
 
 /// Narrow down a point with two labeled 4x4 grid questions (A1..D4) — 33% fewer
@@ -2005,6 +2237,14 @@ fn local_expect_met(expect: &str, ob: &Obs, prev_win: Option<u64>) -> bool {
     }
     let hits = keywords.iter().filter(|&&k| hay.contains(k)).count();
     hits == keywords.len() || (keywords.len() >= 3 && hits * 4 >= keywords.len() * 3)
+}
+
+fn exec_timed(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &mut bool, goal: &str, log: &mut Vec<String>) -> Result<Flow> {
+    let t = Instant::now();
+    let r = exec(cx, a, o, stale, typed_before, goal, log);
+    Stats::add(&cx.stats.act_ms, t.elapsed().as_millis() as u64);
+    Stats::add(&cx.stats.steps, 1);
+    r
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2443,7 +2683,14 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
     }
     log.push(format!("{}. {desc} → {result}", log.len() + 1));
     if needs_settle && settle > 0 {
-        std::thread::sleep(Duration::from_millis(settle));
+        // wait for the screen to stop changing rather than a fixed time:
+        // a click that changes nothing costs ~60 ms, a page load waits for the page
+        if matches!(a.kind.as_str(), "click" | "type" | "scroll") {
+            let stop = || cx.stopped();
+            let _ = screen::settle(settle.min(60), 900, &stop);
+        } else {
+            std::thread::sleep(Duration::from_millis(settle));
+        }
     }
 
     // Fast local-only checkpoint refresh (~2 ms, zero 1–2.5 s remote HTTP stalls between steps!)
@@ -2536,6 +2783,7 @@ pub fn run_burst_actions(
         input,
         last_said: Mutex::new(String::new()),
         web_win: None,
+        stats: Stats::default(),
     };
     let mut obs = observe_fast(&cx);
     // Live points in Gemini's own 0-1000 grid over the whole screen: turn it
@@ -2552,7 +2800,7 @@ pub fn run_burst_actions(
             log.push("stopped by user".into());
             break;
         }
-        match exec(&mut cx, a, &mut obs, &mut stale, &mut typed_before, "live burst", &mut log)? {
+        match exec_timed(&mut cx, a, &mut obs, &mut stale, &mut typed_before, "live burst", &mut log)? {
             Flow::Next => {}
             Flow::Replan(why) => {
                 log.push(why);

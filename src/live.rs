@@ -409,7 +409,7 @@ fn run_live_loop(
         let mut sent_transcription_this_turn = false;
         let (tool_res_tx, tool_res_rx) = channel::<Value>();
 
-        let fps = s.live_video_fps.clamp(0.25, 2.0);
+        let fps = s.live_video_fps.clamp(0.25, 3.0);
         let frame_interval = Duration::from_millis((1000.0 / fps) as u64);
 
         let mut need_reconnect = false;
@@ -562,7 +562,7 @@ fn run_live_loop(
                     let changed = prev_tiles.as_ref().map(|p| screen::diff(p, &cur_tiles).is_some()).unwrap_or(true);
                     if changed {
                         prev_tiles = Some(cur_tiles);
-                        if let Ok((img, _)) = screen::encode(&frame, 768, 52) {
+                        if let Ok((img, _)) = screen::encode(&frame, 1024, 60) {
                             let payload = json!({
                                 "realtimeInput": {
                                     "video": {
