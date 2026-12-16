@@ -59,6 +59,18 @@ pub struct Action {
     /// press Enter after typing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enter: Option<bool>,
+    /// sub-operation for clipboard ("read"|"write") or window ("minimize"|"maximize"|"snap_left"|"snap_right"|"close")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    /// fact text for remember / forget
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact: Option<String>,
+    /// delay in seconds for remind / timer
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_secs: Option<u64>,
+    /// spoken alert message for watch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub say: Option<String>,
 }
 
 impl Action {
@@ -93,7 +105,14 @@ impl Action {
             "focus" => format!("switch to \"{}\"", self.window.as_deref().unwrap_or("")),
             "shell" => format!("run `{}`", clip(self.cmd.as_deref().unwrap_or(""), 60)),
             "wait" => format!("wait {}ms", self.ms.unwrap_or(500)),
-            "note" | "say" => format!("note \"{}\"", clip(self.text.as_deref().unwrap_or(""), 40)),
+            "note" | "say" | "point" | "circle" => format!("guide \"{}\"", clip(self.text.as_deref().unwrap_or(""), 40)),
+            "read" => "read active window text".into(),
+            "clipboard" => format!("clipboard {}", self.op.as_deref().unwrap_or("read")),
+            "window" => format!("window {} {}", self.op.as_deref().unwrap_or(""), self.window.as_deref().unwrap_or("")).trim().to_string(),
+            "remember" => format!("remember \"{}\"", clip(self.fact.as_deref().or(self.text.as_deref()).unwrap_or(""), 40)),
+            "forget" => format!("forget \"{}\"", clip(self.fact.as_deref().or(self.text.as_deref()).unwrap_or(""), 40)),
+            "remind" | "timer" => format!("remind in {}s: {}", self.in_secs.unwrap_or(60), clip(self.text.as_deref().unwrap_or("Timer"), 30)),
+            "watch" => format!("watch \"{}\"", clip(self.expect.as_deref().or(self.window.as_deref()).unwrap_or("window"), 35)),
             other => format!("{other} {}", at()),
         }
     }
@@ -164,7 +183,7 @@ pub fn normalize(mut a: Value) -> Value {
     }
     if let Some(o) = a.as_object_mut() {
         // numbers sent as strings
-        for k in ["id", "n", "dy", "dx", "ms"] {
+        for k in ["id", "n", "dy", "dx", "ms", "in_secs"] {
             if let Some(Value::String(s)) = o.get(k).cloned() {
                 if let Ok(n) = s.trim().trim_start_matches('#').parse::<i64>() {
                     o.insert(k.into(), Value::from(n));
@@ -669,5 +688,18 @@ mod tests {
         assert_eq!(p.actions[0].kind, "click");
         assert_eq!(p.actions[0].id, Some(12));
         assert_eq!(p.actions[1].keys.as_deref(), Some("ctrl+l"));
+    }
+
+    #[test]
+    fn parses_new_v6_native_actions() {
+        let t = r#"{"say":"Got it.","plan":[{"do":"read"},{"do":"clipboard","op":"write","text":"hello"},{"do":"window","op":"snap_left"},{"do":"remember","fact":"prefers dark mode"},{"do":"remind","in_secs":"120","text":"check tea"},{"do":"watch","window":"Terminal","expect":"done","say":"Build finished"}],"done":true}"#;
+        let p = parse_plan(t).unwrap();
+        assert_eq!(p.actions.len(), 6);
+        assert_eq!(p.actions[0].kind, "read");
+        assert_eq!(p.actions[1].op.as_deref(), Some("write"));
+        assert_eq!(p.actions[2].op.as_deref(), Some("snap_left"));
+        assert_eq!(p.actions[3].fact.as_deref(), Some("prefers dark mode"));
+        assert_eq!(p.actions[4].in_secs, Some(120));
+        assert_eq!(p.actions[5].say.as_deref(), Some("Build finished"));
     }
 }

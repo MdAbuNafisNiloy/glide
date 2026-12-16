@@ -11,6 +11,8 @@ pub struct Elem {
     pub id: u32,
     pub role: String,
     pub name: String,
+    /// Current text/value for editable fields or tooltips.
+    pub value: String,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -26,9 +28,31 @@ impl Elem {
     }
 }
 
+struct SnapCache {
+    pid: u32,
+    title: String,
+    at: std::time::Instant,
+    elems: Vec<Elem>,
+}
+
+static SNAP_CACHE: std::sync::Mutex<Option<SnapCache>> = std::sync::Mutex::new(None);
+
+/// Drop the short-lived snapshot cache (call after any action that changes the screen).
+pub fn invalidate() {
+    *SNAP_CACHE.lock().unwrap() = None;
+}
+
 /// Collect elements of the window owned by `pid` (whose title is `title`).
 /// Time-boxed: whatever is found within the budget is returned.
 pub fn snapshot(pid: u32, title: &str, budget: Duration, limit: usize) -> Vec<Elem> {
+    {
+        let g = SNAP_CACHE.lock().unwrap();
+        if let Some(c) = g.as_ref() {
+            if c.pid == pid && c.title == title && c.at.elapsed() < Duration::from_millis(140) && c.elems.len() <= limit {
+                return c.elems.clone();
+            }
+        }
+    }
     let mut v = platform::collect(pid, title, budget, limit * 2);
     // de-duplicate identical boxes (nested button+label) and number them
     let mut seen = std::collections::HashSet::new();
@@ -37,7 +61,19 @@ pub fn snapshot(pid: u32, title: &str, budget: Duration, limit: usize) -> Vec<El
     for (i, e) in v.iter_mut().enumerate() {
         e.id = i as u32 + 1;
     }
+    *SNAP_CACHE.lock().unwrap() = Some(SnapCache {
+        pid,
+        title: title.to_string(),
+        at: std::time::Instant::now(),
+        elems: v.clone(),
+    });
     v
+}
+
+/// Extract visible readable text from the active window (headings, paragraphs, labels, inputs)
+/// so Glide can summarize pages or read errors without taking a screenshot.
+pub fn read_visible_text(pid: u32, title: &str, max_chars: usize) -> String {
+    platform::read_text(pid, title, Duration::from_millis(700), max_chars)
 }
 
 /// Press a button / link / menu item through accessibility, without the
@@ -59,11 +95,17 @@ pub fn render(elems: &[Elem], scale: f64) -> String {
     let mut s = String::new();
     for e in elems {
         let (cx, cy) = e.center();
+        let val = if !e.value.trim().is_empty() && e.value.trim() != e.name.trim() {
+            format!(" val=\"{}\"", crate::plan::clip(&e.value.replace('\n', " "), 40))
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            "{} {} \"{}\" @{},{}{}\n",
+            "{} {} \"{}\"{} @{},{}{}\n",
             e.id,
             e.role,
             crate::plan::clip(&e.name.replace('\n', " "), 60),
+            val,
             (cx as f64 * scale).round(),
             (cy as f64 * scale).round(),
             if e.focused { " (focused)" } else { "" }
@@ -161,41 +203,63 @@ mod platform {
     const SHOWING: u64 = 1 << 25;
     const VISIBLE: u64 = 1 << 30;
 
-    pub fn collect(pid: u32, title: &str, budget: Duration, limit: usize) -> Vec<Elem> {
-        let t0 = Instant::now();
-        let Some(c) = bus() else { return vec![] };
-        let root = "/org/a11y/atspi/accessible/root";
-        let apps = children(&c, "org.a11y.atspi.Registry", root);
-        // which application belongs to the active window's process?
-        let mut app = None;
-        for (dest, path) in &apps {
-            let p: Option<u32> = call(&c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", &(dest.as_str(),));
-            if p == Some(pid) {
-                app = Some((dest.clone(), path.to_string()));
-                break;
-            }
-        }
-        let Some((dest, app_path)) = app else { return vec![] };
-        // pick the active frame, or the one named like the window
-        let frames = children(&c, &dest, &app_path);
-        let mut start = None;
-        for (_, fp) in &frames {
-            let st = states(&c, &dest, fp.as_str());
-            if st & ACTIVE != 0 {
-                start = Some(fp.to_string());
-                break;
-            }
-        }
-        if start.is_none() {
-            for (_, fp) in &frames {
-                let n = prop_string(&c, &dest, fp.as_str(), "Name");
-                if !n.is_empty() && (title.contains(&n) || n.contains(title)) {
-                    start = Some(fp.to_string());
-                    break;
+    fn text_value(c: &Connection, dest: &str, path: &str) -> String {
+        call::<String>(c, dest, path, "org.a11y.atspi.Text", "GetText", &(0i32, 60i32)).unwrap_or_default()
+    }
+
+    /// Cache pid -> (atspi_dest, app_path) to skip scanning every registered app on each snapshot.
+    static PID_MAP: std::sync::Mutex<Option<std::collections::HashMap<u32, (String, String)>>> = std::sync::Mutex::new(None);
+
+    fn find_app(c: &Connection, pid: u32) -> Option<(String, String)> {
+        {
+            let g = PID_MAP.lock().unwrap();
+            if let Some(m) = g.as_ref() {
+                if let Some((dest, path)) = m.get(&pid) {
+                    // verify the cached app still responds quickly
+                    if !children(c, dest, path).is_empty() {
+                        return Some((dest.clone(), path.clone()));
+                    }
                 }
             }
         }
-        let Some(start) = start.or_else(|| frames.first().map(|f| f.1.to_string())) else { return vec![] };
+        let root = "/org/a11y/atspi/accessible/root";
+        let apps = children(c, "org.a11y.atspi.Registry", root);
+        let mut found = None;
+        let mut map = PID_MAP.lock().unwrap();
+        let m = map.get_or_insert_with(std::collections::HashMap::new);
+        for (dest, path) in &apps {
+            let p: Option<u32> = call(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", &(dest.as_str(),));
+            if let Some(p) = p {
+                m.insert(p, (dest.clone(), path.to_string()));
+                if p == pid {
+                    found = Some((dest.clone(), path.to_string()));
+                }
+            }
+        }
+        found
+    }
+
+    fn active_frame(c: &Connection, dest: &str, app_path: &str, title: &str) -> Option<String> {
+        let frames = children(c, dest, app_path);
+        for (_, fp) in &frames {
+            if states(c, dest, fp.as_str()) & ACTIVE != 0 {
+                return Some(fp.to_string());
+            }
+        }
+        for (_, fp) in &frames {
+            let n = prop_string(c, dest, fp.as_str(), "Name");
+            if !n.is_empty() && (title.contains(&n) || n.contains(title)) {
+                return Some(fp.to_string());
+            }
+        }
+        frames.first().map(|f| f.1.to_string())
+    }
+
+    pub fn collect(pid: u32, title: &str, budget: Duration, limit: usize) -> Vec<Elem> {
+        let t0 = Instant::now();
+        let Some(c) = bus() else { return vec![] };
+        let Some((dest, app_path)) = find_app(&c, pid) else { return vec![] };
+        let Some(start) = active_frame(&c, &dest, &app_path, title) else { return vec![] };
         let mut out = vec![];
         let mut stack = vec![(start, 0u32)];
         let mut visited = 0;
@@ -211,21 +275,33 @@ mod platform {
             let role: String = call(&c, &dest, &path, "org.a11y.atspi.Accessible", "GetRoleName", &()).unwrap_or_default();
             if INTERACTIVE.contains(&role.as_str()) && st & VISIBLE != 0 {
                 let is_text = role == "text" || role == "table cell";
-                let keep = if is_text { st & (EDITABLE | FOCUSABLE) != 0 } else { true };
+                let editable = st & EDITABLE != 0;
+                let keep = if is_text { editable || (st & FOCUSABLE != 0) } else { true };
                 if keep {
-                    let name = prop_string(&c, &dest, &path, "Name");
+                    let mut name = prop_string(&c, &dest, &path, "Name");
+                    if name.trim().is_empty() {
+                        // icon-only buttons often store their label in Description
+                        name = prop_string(&c, &dest, &path, "Description");
+                    }
                     let ext: Option<(i32, i32, i32, i32)> = call(&c, &dest, &path, "org.a11y.atspi.Component", "GetExtents", &(0u32,));
                     if let Some((x, y, w, h)) = ext {
-                        let editable = st & EDITABLE != 0;
                         if (!name.trim().is_empty() || editable) && w > 0 && h > 0 && x > -10000 {
                             let r = if editable && is_text { "input".to_string() } else { short_role(&role) };
-                            out.push(Elem { id: 0, role: r, name, x, y, w, h, focused: st & FOCUSED != 0, handle: format!("{dest}|{path}") });
+                            let value = if editable || r == "input" || r == "combo" {
+                                text_value(&c, &dest, &path).trim().to_string()
+                            } else {
+                                String::new()
+                            };
+                            out.push(Elem { id: 0, role: r, name, value, x, y, w, h, focused: st & FOCUSED != 0, handle: format!("{dest}|{path}") });
                         }
                     }
                 }
             }
-            // don't descend into big leaf-ish widgets
-            if matches!(role.as_str(), "push button" | "link" | "entry" | "menu item" | "combo box" | "terminal") {
+            // don't descend into leaf widgets or decorative chrome
+            if matches!(
+                role.as_str(),
+                "push button" | "link" | "entry" | "menu item" | "combo box" | "terminal" | "label" | "image" | "separator" | "scroll bar" | "status bar" | "icon"
+            ) {
                 continue;
             }
             let kids = children(&c, &dest, &path);
@@ -236,6 +312,49 @@ mod platform {
         // reading order: top to bottom, left to right
         out.sort_by_key(|e| (e.y / 8, e.x));
         out
+    }
+
+    pub fn read_text(pid: u32, title: &str, budget: Duration, max_chars: usize) -> String {
+        let t0 = Instant::now();
+        let Some(c) = bus() else { return String::new() };
+        let Some((dest, app_path)) = find_app(&c, pid) else { return String::new() };
+        let Some(start) = active_frame(&c, &dest, &app_path, title) else { return String::new() };
+        let mut out = String::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![(start, 0u32)];
+        let mut visited = 0;
+        while let Some((path, depth)) = stack.pop() {
+            if t0.elapsed() > budget || out.len() >= max_chars || visited > 3500 {
+                break;
+            }
+            visited += 1;
+            let st = states(&c, &dest, &path);
+            if depth > 0 && st & SHOWING == 0 {
+                continue;
+            }
+            let role: String = call(&c, &dest, &path, "org.a11y.atspi.Accessible", "GetRoleName", &()).unwrap_or_default();
+            if matches!(role.as_str(), "paragraph" | "heading" | "label" | "text" | "document web" | "document frame" | "static" | "list item" | "link" | "entry" | "terminal") {
+                let mut txt = call::<String>(&c, &dest, &path, "org.a11y.atspi.Text", "GetText", &(0i32, 400i32)).unwrap_or_default();
+                if txt.trim().is_empty() {
+                    txt = prop_string(&c, &dest, &path, "Name");
+                }
+                let cleaned = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                if cleaned.len() >= 2 && seen.insert(cleaned.clone()) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&cleaned);
+                }
+            }
+            if matches!(role.as_str(), "scroll bar" | "separator" | "image" | "icon") {
+                continue;
+            }
+            let kids = children(&c, &dest, &path);
+            for (_, kp) in kids.into_iter().rev() {
+                stack.push((kp.to_string(), depth + 1));
+            }
+        }
+        crate::plan::clip(&out, max_chars)
     }
 }
 
@@ -339,10 +458,13 @@ mod platform {
         let root = uia.ElementFromHandle(fg)?;
         let cache = uia.CreateCacheRequest()?;
         cache.AddProperty(UIA_NamePropertyId)?;
+        cache.AddProperty(UIA_HelpTextPropertyId)?;
         cache.AddProperty(UIA_ControlTypePropertyId)?;
         cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
         cache.AddProperty(UIA_HasKeyboardFocusPropertyId)?;
         cache.AddProperty(UIA_IsPasswordPropertyId)?;
+        cache.AddPattern(UIA_ValuePatternId)?;
+        cache.AddProperty(UIA_ValueValuePropertyId)?;
         let cond = uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
         let arr = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache)?;
         let n = arr.Length()?;
@@ -354,17 +476,71 @@ mod platform {
             let Ok(e) = arr.GetElement(i) else { continue };
             let Ok(ct) = e.CachedControlType() else { continue };
             let Some(role) = role_of(ct) else { continue };
-            let name = e.CachedName().map(|b| b.to_string()).unwrap_or_default();
+            let mut name = e.CachedName().map(|b| b.to_string()).unwrap_or_default();
+            if name.trim().is_empty() {
+                name = e.CachedHelpText().map(|b| b.to_string()).unwrap_or_default();
+            }
             if name.trim().is_empty() && role != "input" {
                 continue;
             }
             let Ok(r) = e.CachedBoundingRectangle() else { continue };
             let focused = e.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false);
             let role = if role == "input" && e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false) { "password" } else { role };
-            out.push(Elem { id: 0, role: short_role(role), name, x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top, focused, handle: String::new() });
+            let value = if matches!(role, "input" | "combo") {
+                use windows::core::Interface;
+                e.GetCachedPattern(UIA_ValuePatternId)
+                    .ok()
+                    .and_then(|p| p.cast::<IUIAutomationValuePattern>().ok())
+                    .and_then(|vp| vp.CachedValue().ok())
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.push(Elem { id: 0, role: short_role(role), name, value, x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top, focused, handle: String::new() });
         }
         out.sort_by_key(|e| (e.y / 8, e.x));
         Ok(out)
+    }
+
+    pub fn read_text(_pid: u32, _title: &str, _budget: Duration, max_chars: usize) -> String {
+        std::thread::spawn(move || unsafe { read_inner(max_chars).unwrap_or_default() }).join().unwrap_or_default()
+    }
+
+    unsafe fn read_inner(max_chars: usize) -> windows::core::Result<String> {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let fg: HWND = GetForegroundWindow();
+        if fg.0.is_null() {
+            return Ok(String::new());
+        }
+        let root = uia.ElementFromHandle(fg)?;
+        let cache = uia.CreateCacheRequest()?;
+        cache.AddProperty(UIA_NamePropertyId)?;
+        cache.AddProperty(UIA_ControlTypePropertyId)?;
+        let cond = uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
+        let arr = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache)?;
+        let n = arr.Length()?;
+        let mut out = String::new();
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..n {
+            if out.len() >= max_chars {
+                break;
+            }
+            let Ok(e) = arr.GetElement(i) else { continue };
+            let Ok(ct) = e.CachedControlType() else { continue };
+            if ct == UIA_TextControlTypeId || ct == UIA_DocumentControlTypeId || ct == UIA_EditControlTypeId || ct == UIA_ListItemControlTypeId || ct == UIA_HyperlinkControlTypeId {
+                let name = e.CachedName().map(|b| b.to_string()).unwrap_or_default();
+                let cleaned = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                if cleaned.len() >= 2 && seen.insert(cleaned.clone()) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&cleaned);
+                }
+            }
+        }
+        Ok(crate::plan::clip(&out, max_chars))
     }
 }
 
@@ -379,5 +555,8 @@ mod platform {
     }
     pub fn focus(_e: &Elem) -> bool {
         false
+    }
+    pub fn read_text(_pid: u32, _title: &str, _b: std::time::Duration, _max: usize) -> String {
+        String::new()
     }
 }

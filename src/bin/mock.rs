@@ -253,16 +253,17 @@ fn openai_decide(v: &Value) -> Value {
     let input = input_text(v);
     let mut answers = vec![];
     for q in v["questions"].as_array().cloned().unwrap_or_default() {
-        let text = q["question"].as_str().or(q["text"].as_str()).unwrap_or("").to_string();
+        let name = q["name"].as_str().unwrap_or("").to_string();
+        let text = q["instructions"].as_str().or(q["question"].as_str()).or(q["text"].as_str()).unwrap_or("").to_string();
         eprintln!("   decision {}: {}", q["type"], text);
         match q["type"].as_str() {
             Some("choice") => {
                 let ch: Vec<(String, String)> = q["choices"].as_array().cloned().unwrap_or_default().iter().map(|c| (c["value"].as_str().unwrap_or("").to_string(), c["description"].as_str().unwrap_or("").to_string())).collect();
                 let (pick, conf) = best(&ch, &text, &input);
                 eprintln!("     → {pick} ({conf})");
-                answers.push(json!({"type":"choice","choice":pick,"confidence":conf}));
+                answers.push(json!({"name":name,"type":"choice","choice":pick,"confidence":conf}));
             }
-            _ => answers.push(json!({"type":"predicate","probability":0.9})),
+            _ => answers.push(json!({"name":name,"type":"predicate","probability":0.9})),
         }
     }
     json!({"answers":answers,"usage":{"input_tokens":input.len()/4,"output_tokens":0}})
@@ -273,14 +274,14 @@ fn gemini_decide(v: &Value) -> Value {
     let mut answers = serde_json::Map::new();
     if let Some(qs) = v["questions"].as_object() {
         for (name, q) in qs {
-            if let Some(c) = q.get("choice") {
-                let text = c["instructions"].as_str().unwrap_or("").to_string();
-                let ch: Vec<(String, String)> = c["criteria"].as_object().map(|m| m.iter().map(|(k, d)| (k.clone(), d.as_str().unwrap_or("").to_string())).collect()).unwrap_or_default();
+            if q["type"].as_str() == Some("choice") || q.get("criteria").is_some() {
+                let text = q["instructions"].as_str().unwrap_or("").to_string();
+                let ch: Vec<(String, String)> = q["criteria"].as_object().map(|m| m.iter().map(|(k, d)| (k.clone(), d.as_str().unwrap_or("").to_string())).collect()).unwrap_or_default();
                 let (pick, conf) = best(&ch, &text, &input);
                 eprintln!("   decision choice {text} → {pick}");
                 answers.insert(name.clone(), json!({"choice":pick,"confidence":conf}));
             } else {
-                answers.insert(name.clone(), json!({"noul":true,"confidence":0.9}));
+                answers.insert(name.clone(), json!({"noul":0.9,"confidence":0.9}));
             }
         }
     }

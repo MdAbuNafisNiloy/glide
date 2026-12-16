@@ -9,7 +9,7 @@ pub struct Win {
     pub rect: (i32, i32, i32, i32), // x, y, w, h
 }
 
-pub use platform::{active, compositor_running, focus, list};
+pub use platform::{active, close, compositor_running, focus, list, maximize, minimize, snap};
 
 pub fn own_pid() -> u32 {
     std::process::id()
@@ -59,6 +59,11 @@ mod platform {
         name: Atom,
         utf8: Atom,
         pid: Atom,
+        wm_state: Atom,
+        max_vert: Atom,
+        max_horz: Atom,
+        close_win: Atom,
+        change_state: Atom,
     }
 
     static X11: Mutex<Option<X>> = Mutex::new(None);
@@ -78,6 +83,11 @@ mod platform {
                     name: atom(&c, "_NET_WM_NAME"),
                     utf8: atom(&c, "UTF8_STRING"),
                     pid: atom(&c, "_NET_WM_PID"),
+                    wm_state: atom(&c, "_NET_WM_STATE"),
+                    max_vert: atom(&c, "_NET_WM_STATE_MAXIMIZED_VERT"),
+                    max_horz: atom(&c, "_NET_WM_STATE_MAXIMIZED_HORZ"),
+                    close_win: atom(&c, "_NET_CLOSE_WINDOW"),
+                    change_state: atom(&c, "WM_CHANGE_STATE"),
                 };
                 *g = Some(X { c, root, a });
             }
@@ -172,6 +182,49 @@ mod platform {
             Some(true)
         })
     }
+
+    pub fn minimize(id: u64) -> bool {
+        with(|x| {
+            // IconicState = 3
+            let ev = ClientMessageEvent::new(32, id as Window, x.a.change_state, [3u32, 0, 0, 0, 0]);
+            x.c.send_event(false, x.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev).ok()?;
+            x.c.flush().ok()?;
+            Some(true)
+        })
+    }
+
+    pub fn maximize(id: u64) -> bool {
+        with(|x| {
+            // _NET_WM_STATE_ADD = 1
+            let ev = ClientMessageEvent::new(32, id as Window, x.a.wm_state, [1u32, x.a.max_vert, x.a.max_horz, 1, 0]);
+            x.c.send_event(false, x.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev).ok()?;
+            x.c.flush().ok()?;
+            Some(true)
+        })
+    }
+
+    pub fn snap(id: u64, left: bool) -> bool {
+        let (sw, sh) = crate::screen::screen_size();
+        with(|x| {
+            // remove maximized state first so configure_window takes effect
+            let unmax = ClientMessageEvent::new(32, id as Window, x.a.wm_state, [0u32, x.a.max_vert, x.a.max_horz, 1, 0]);
+            let _ = x.c.send_event(false, x.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, unmax);
+            let hw = (sw / 2).max(320);
+            let x_pos = if left { 0i32 } else { hw as i32 };
+            let _ = x.c.configure_window(id as Window, &ConfigureWindowAux::new().x(x_pos).y(0).width(hw).height(sh.saturating_sub(36)));
+            x.c.flush().ok()?;
+            Some(true)
+        })
+    }
+
+    pub fn close(id: u64) -> bool {
+        with(|x| {
+            let ev = ClientMessageEvent::new(32, id as Window, x.a.close_win, [0u32, 1, 0, 0, 0]);
+            x.c.send_event(false, x.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev).ok()?;
+            x.c.flush().ok()?;
+            Some(true)
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -257,6 +310,30 @@ mod platform {
             SetForegroundWindow(h).as_bool()
         }
     }
+
+    pub fn minimize(id: u64) -> bool {
+        unsafe { ShowWindow(HWND(id as usize as *mut _), SW_MINIMIZE).as_bool() }
+    }
+
+    pub fn maximize(id: u64) -> bool {
+        unsafe { ShowWindow(HWND(id as usize as *mut _), SW_MAXIMIZE).as_bool() }
+    }
+
+    pub fn snap(id: u64, left: bool) -> bool {
+        unsafe {
+            let h = HWND(id as usize as *mut _);
+            let _ = ShowWindow(h, SW_RESTORE);
+            let sw = GetSystemMetrics(SM_CXSCREEN);
+            let sh = GetSystemMetrics(SM_CYSCREEN).saturating_sub(40);
+            let hw = (sw / 2).max(320);
+            let x = if left { 0 } else { hw };
+            SetWindowPos(h, None, x, 0, hw, sh, SWP_NOZORDER | SWP_NOACTIVATE).is_ok()
+        }
+    }
+
+    pub fn close(id: u64) -> bool {
+        unsafe { PostMessageW(Some(HWND(id as usize as *mut _)), WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0)).is_ok() }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -272,6 +349,18 @@ mod platform {
         None
     }
     pub fn focus(_id: u64) -> bool {
+        false
+    }
+    pub fn minimize(_id: u64) -> bool {
+        false
+    }
+    pub fn maximize(_id: u64) -> bool {
+        false
+    }
+    pub fn snap(_id: u64, _left: bool) -> bool {
+        false
+    }
+    pub fn close(_id: u64) -> bool {
         false
     }
 }

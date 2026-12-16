@@ -1,5 +1,14 @@
 # What was and wasn't tested
 
+## 0.6.0
+- Implemented the full v0.6 "Jarvis Engine" update locally (per project convention, compilation and unit tests run on GitHub Actions rather than locally).
+- Added unit tests covering multi-clause local chaining, math/unit evaluation, timer/reminder parsing, procedural routine `{slot}` templates, personal memory formatting, privacy-guarded proactive clipboard classification, Set-of-Mark/grid rendering, earcon PCM synthesis, VAD & WAV encoding, new native plan actions, and Wake-Word / Follow-Up / Push-to-Talk voice filtering.
+- Needs desktop verification after CI builds the `.deb` / `.exe`:
+  - Live `whisper.cpp` / Cloud Whisper STT and Push-to-Talk key tracking.
+  - Guide-Me click-through highlight ring on X11 and Windows.
+  - Proactive Island timer countdown badge and clipboard quick-action pills.
+  - Real-world latency & cost benchmark against v0.5.1.
+
 ## 0.5.1
 - Checked on the developer's own desktop with the installed 0.5.0. Through the
   command line, "hello" got a reply, "open the system settings" opened it, and

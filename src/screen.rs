@@ -89,6 +89,170 @@ pub fn encode_region(frame: &Frame, x: u32, y: u32, w: u32, h: u32, max_w: u32, 
     encode(&Frame { w, h, rgba }, max_w, quality)
 }
 
+/// Encode a screenshot with crisp Set-of-Mark (SoM) numbered tags `[1]`, `[2]`...
+/// overlaid on the in-memory image (never shown on the user's screen). When
+/// `elems` is empty, overlays a subtle 4x4 labeled coordinate grid (`A1`..`D4`).
+pub fn encode_som(frame: &Frame, elems: &[crate::a11y::Elem], max_w: u32, quality: u8) -> Result<(ImageData, f64)> {
+    let mut f = Frame { w: frame.w, h: frame.h, rgba: frame.rgba.clone() };
+    if elems.is_empty() {
+        draw_grid(&mut f, 4, 4);
+    } else {
+        for e in elems.iter().take(65) {
+            let x = e.x.max(0) as u32;
+            let y = e.y.max(0) as u32;
+            let w = e.w.max(1) as u32;
+            let h = e.h.max(1) as u32;
+            if x >= f.w || y >= f.h {
+                continue;
+            }
+            let col = if e.focused { [34, 211, 238] } else { [124, 92, 255] };
+            draw_rect_outline(&mut f, x, y, w.min(f.w - x), h.min(f.h - y), col);
+            let tag = e.id.to_string();
+            let tw = (tag.len() as u32) * 6 + 6;
+            let th = 11u32;
+            let tx = x.min(f.w.saturating_sub(tw));
+            let ty = y.saturating_sub(th).min(f.h.saturating_sub(th));
+            fill_rect(&mut f, tx, ty, tw, th, [20, 18, 42]);
+            draw_rect_outline(&mut f, tx, ty, tw, th, col);
+            draw_label(&mut f, tx + 3, ty + 2, &tag, [255, 255, 255]);
+        }
+    }
+    encode(&f, max_w, quality)
+}
+
+/// Crop a region and draw a labeled 4x4 grid (`A1`..`D4`) on top for accurate visual grounding.
+pub fn encode_region_grid(frame: &Frame, x: u32, y: u32, w: u32, h: u32, max_w: u32, quality: u8) -> Result<(ImageData, f64)> {
+    let x = x.min(frame.w.saturating_sub(1));
+    let y = y.min(frame.h.saturating_sub(1));
+    let w = w.min(frame.w - x).max(1);
+    let h = h.min(frame.h - y).max(1);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        let s = ((row * frame.w + x) * 4) as usize;
+        rgba.extend_from_slice(&frame.rgba[s..s + (w * 4) as usize]);
+    }
+    let mut sub = Frame { w, h, rgba };
+    draw_grid(&mut sub, 4, 4);
+    encode(&sub, max_w, quality)
+}
+
+fn draw_grid(f: &mut Frame, cols: u32, rows: u32) {
+    let col = [34, 211, 238];
+    for c in 1..cols {
+        let x = f.w * c / cols;
+        for y in 0..f.h {
+            if y % 3 != 0 {
+                blend_px(f, x, y, col, 130);
+            }
+        }
+    }
+    for r in 1..rows {
+        let y = f.h * r / rows;
+        for x in 0..f.w {
+            if x % 3 != 0 {
+                blend_px(f, x, y, col, 130);
+            }
+        }
+    }
+    for r in 0..rows {
+        for c in 0..cols {
+            let label = format!("{}{}", (b'A' + r as u8) as char, c + 1);
+            let cx = (f.w * c / cols) + 6;
+            let cy = (f.h * r / rows) + 6;
+            fill_rect(f, cx.saturating_sub(2), cy.saturating_sub(2), 18, 11, [16, 20, 36]);
+            draw_label(f, cx, cy, &label, [34, 211, 238]);
+        }
+    }
+}
+
+fn blend_px(f: &mut Frame, x: u32, y: u32, rgb: [u8; 3], alpha: u8) {
+    if x >= f.w || y >= f.h {
+        return;
+    }
+    let i = ((y * f.w + x) * 4) as usize;
+    let a = alpha as u16;
+    let inv = 255 - a;
+    f.rgba[i] = ((rgb[0] as u16 * a + f.rgba[i] as u16 * inv) / 255) as u8;
+    f.rgba[i + 1] = ((rgb[1] as u16 * a + f.rgba[i + 1] as u16 * inv) / 255) as u8;
+    f.rgba[i + 2] = ((rgb[2] as u16 * a + f.rgba[i + 2] as u16 * inv) / 255) as u8;
+}
+
+fn fill_rect(f: &mut Frame, x: u32, y: u32, w: u32, h: u32, rgb: [u8; 3]) {
+    let x1 = (x + w).min(f.w);
+    let y1 = (y + h).min(f.h);
+    for yy in y..y1 {
+        for xx in x..x1 {
+            blend_px(f, xx, yy, rgb, 225);
+        }
+    }
+}
+
+fn draw_rect_outline(f: &mut Frame, x: u32, y: u32, w: u32, h: u32, rgb: [u8; 3]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let x1 = (x + w - 1).min(f.w.saturating_sub(1));
+    let y1 = (y + h - 1).min(f.h.saturating_sub(1));
+    for xx in x..=x1 {
+        blend_px(f, xx, y, rgb, 210);
+        blend_px(f, xx, y1, rgb, 210);
+    }
+    for yy in y..=y1 {
+        blend_px(f, x, yy, rgb, 210);
+        blend_px(f, x1, yy, rgb, 210);
+    }
+}
+
+/// Minimal 5x7 bitmap font for digits 0-9 and A-D (used in Set-of-Mark badges & 4x4 grid).
+fn glyph(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        _ => [0; 7],
+    }
+}
+
+fn draw_label(f: &mut Frame, mut x: u32, y: u32, text: &str, rgb: [u8; 3]) {
+    for ch in text.chars() {
+        let g = glyph(ch);
+        for (ry, row) in g.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (row >> (4 - rx)) & 1 != 0 {
+                    blend_px(f, x + rx, y + ry as u32, rgb, 255);
+                }
+            }
+        }
+        x += 6;
+    }
+}
+
+#[cfg(test)]
+mod som_tests {
+    use super::*;
+
+    #[test]
+    fn encodes_som_and_grid_safely() {
+        let f = Frame { w: 160, h: 120, rgba: vec![40u8; 160 * 120 * 4] };
+        let el = crate::a11y::Elem { id: 12, role: "button".into(), name: "Send".into(), value: String::new(), x: 10, y: 15, w: 60, h: 24, focused: false, handle: String::new() };
+        let (img, _) = encode_som(&f, &[el], 160, 60).unwrap();
+        assert!(!img.jpeg_b64.is_empty());
+        let (grid, _) = encode_region_grid(&f, 0, 0, 160, 120, 160, 60).unwrap();
+        assert!(!grid.jpeg_b64.is_empty());
+    }
+}
+
 pub fn save_png(frame: &Frame, path: &std::path::Path) -> Result<()> {
     let img = image::RgbaImage::from_raw(frame.w, frame.h, frame.rgba.clone()).ok_or_else(|| anyhow!("bad frame"))?;
     img.save(path)?;

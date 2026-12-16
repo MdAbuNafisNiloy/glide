@@ -2,8 +2,10 @@
 //! working border), global hotkey, Esc-Esc stop and voice wiring.
 
 use crate::agent::{self, Ev, Shared};
-use crate::config::{ActionSpeed, ConfirmLevel, DecisionKind, ModelRef, Price, Provider, Settings, TtsEngine, Wire};
+use crate::config::{ActionSpeed, ConfirmLevel, DecisionKind, ModelRef, Price, Provider, Settings, SttEngine, TtsEngine, VoiceMode, Wire};
 use crate::keys::{self, KeyEntry, KeyStore};
+use crate::proactive::ProactiveEv;
+use crate::voice::earcon::{self, Earcon};
 use crate::voice::{models, stt, tts::Tts};
 use eframe::egui::{self, Color32, RichText};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +17,9 @@ pub static PANEL_FOCUSED: AtomicBool = AtomicBool::new(false);
 pub static PANEL_HOVERED: AtomicBool = AtomicBool::new(false);
 /// Settings → Behavior: pause while you click or type outside Glide.
 pub static PAUSE_ON_USER: AtomicBool = AtomicBool::new(true);
+/// True while the configured push-to-talk key is held down.
+pub static PTT_HELD: AtomicBool = AtomicBool::new(false);
+static PTT_KEY: Mutex<String> = Mutex::new(String::new());
 
 
 #[derive(Clone)]
@@ -407,13 +412,14 @@ enum Tab {
     Models,
     Keys,
     Voice,
+    Memory,
     Behavior,
     Theme,
     Usage,
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [Tab::Overview, Tab::Models, Tab::Keys, Tab::Voice, Tab::Behavior, Tab::Theme, Tab::Usage];
+    const ALL: [Tab; 8] = [Tab::Overview, Tab::Models, Tab::Keys, Tab::Voice, Tab::Memory, Tab::Behavior, Tab::Theme, Tab::Usage];
 
     fn label(self) -> &'static str {
         match self {
@@ -421,6 +427,7 @@ impl Tab {
             Tab::Models => "Models",
             Tab::Keys => "API keys",
             Tab::Voice => "Voice",
+            Tab::Memory => "Memory",
             Tab::Behavior => "Behavior",
             Tab::Theme => "Appearance",
             Tab::Usage => "Usage",
@@ -430,10 +437,11 @@ impl Tab {
     fn blurb(self) -> &'static str {
         match self {
             Tab::Overview => "Status, shortcuts and your recent tasks.",
-            Tab::Models => "Which AI plans the steps, and which cheap model checks them.",
+            Tab::Models => "Main planner, Quick model for instant Q&A, and Decision checker.",
             Tab::Keys => "Keys stay on this computer and never go in the log.",
-            Tab::Voice => "Speech recognition and the voice run locally, English only.",
-            Tab::Behavior => "Hotkey, spending cap, safety and screenshots.",
+            Tab::Voice => "Speech recognition (Vosk / Whisper), voice mode, and spoken replies.",
+            Tab::Memory => "Personal facts Glide remembers and zero-cost learned routines.",
+            Tab::Behavior => "Hotkey, spending cap, safety, vision and proactive assistant options.",
             Tab::Theme => "Colours only; everything stays where it is.",
             Tab::Usage => "Tokens, cost and model prices.",
         }
@@ -577,6 +585,15 @@ pub struct GlideApp {
     sug_sel: Option<usize>,
     /// filter for the provider list in Settings → API keys
     key_filter: String,
+    /// events from the proactive background monitor (timers, watchers, clipboard quick-actions)
+    proactive_rx: Receiver<ProactiveEv>,
+    /// opt-in 1-click contextual suggestion chip shown briefly under the island
+    proactive_sug: Option<(crate::proactive::Suggestion, Instant)>,
+    /// hot follow-up conversation window (no wake word needed while active)
+    follow_up_until: Option<Instant>,
+    /// edit buffers for Settings → Memory
+    mem_name_buf: String,
+    mem_fact_buf: String,
     ctx: egui::Context,
 }
 
@@ -595,6 +612,10 @@ impl GlideApp {
         }
         crate::cursor::set_enabled(true);
         PAUSE_ON_USER.store(s.pause_on_user, Ordering::Relaxed);
+        crate::apps::CHROMIUM_A11Y.store(s.chromium_a11y, Ordering::Relaxed);
+        crate::proactive::PROACTIVE_ENABLED.store(s.proactive_enabled, Ordering::Relaxed);
+        crate::proactive::CLIPBOARD_PROACTIVE.store(s.proactive_clipboard, Ordering::Relaxed);
+        *PTT_KEY.lock().unwrap() = s.ptt_key.clone();
         let ks = KeyStore::load();
         {
             // cloud voice: switch to a provider you actually have a key for
@@ -608,10 +629,12 @@ impl GlideApp {
         keys::set_global(ks.clone());
         let (tx, rx) = channel();
         let (bg_tx, bg_rx) = channel();
+        let (pro_tx, pro_rx) = channel();
         let sh = Arc::new(Shared::default());
         set_theme(&s.theme);
         style(&cc.egui_ctx);
         let tts = Tts::from_settings(&s);
+        let mem_name_buf = crate::memory::snapshot().user_name;
         let mut app = GlideApp {
             ks,
             sh: sh.clone(),
@@ -663,6 +686,11 @@ impl GlideApp {
             history: load_history(),
             sug_sel: None,
             key_filter: String::new(),
+            proactive_rx: pro_rx,
+            proactive_sug: None,
+            follow_up_until: None,
+            mem_name_buf,
+            mem_fact_buf: String::new(),
             ctx: cc.egui_ctx.clone(),
             s,
         };
@@ -698,7 +726,8 @@ impl GlideApp {
         }
         app.register_hotkey();
         start_watchers(sh, cc.egui_ctx.clone(), bg_tx);
-        if (app.s.voice_enabled && stt::ready(&app.s.stt_dir()).is_ok()) || std::env::var_os("GLIDE_TEST_HEAR").is_some() {
+        crate::proactive::start(pro_tx, notify_of(&cc.egui_ctx));
+        if (app.s.voice_enabled && stt::ready_for(&app.s).is_ok()) || std::env::var_os("GLIDE_TEST_HEAR").is_some() {
             app.set_mic(true);
         }
         app
@@ -745,7 +774,7 @@ impl GlideApp {
             }
             let started = match std::env::var_os("GLIDE_TEST_HEAR") {
                 Some(p) => Ok(stt::start_scripted(p.into(), notify_of(&self.ctx))),
-                None => stt::start(&self.s.stt_dir(), notify_of(&self.ctx)),
+                None => stt::start_with_settings(&self.s, notify_of(&self.ctx)),
             };
             match started {
                 Ok(l) => {
@@ -801,6 +830,8 @@ impl GlideApp {
             return;
         }
         self.tts.stop();
+        crate::guide::hide();
+        self.proactive_sug = None;
         self.remember(&text);
         self.start_task(text);
     }
@@ -951,6 +982,9 @@ impl GlideApp {
             self.say_out(t);
             self.spoke_this_task = true;
         }
+        if self.s.follow_up_secs > 0 {
+            self.follow_up_until = Some(Instant::now() + Duration::from_secs(self.s.follow_up_secs));
+        }
     }
 
     /// Speak, and remember it so the mic doesn't hear it as a new request.
@@ -1086,6 +1120,21 @@ impl GlideApp {
                 }
             }
         }
+        while let Ok(pev) = self.proactive_rx.try_recv() {
+            match pev {
+                ProactiveEv::Alert(msg) => {
+                    earcon::play(Earcon::Alert, self.s.earcons);
+                    self.notice = Some((msg.clone(), Instant::now()));
+                    self.lines.push(Line::Glide(msg.clone()));
+                    self.speak(&msg);
+                }
+                ProactiveEv::Suggest(sug) => {
+                    if !self.sh.busy.load(Ordering::Relaxed) {
+                        self.proactive_sug = Some((sug, Instant::now()));
+                    }
+                }
+            }
+        }
         // voice. Glide's own voice must never reach the recognizer: the mic is
         // deaf while it talks and for a moment after, and anything that still
         // sounds like what it just said is dropped.
@@ -1096,6 +1145,7 @@ impl GlideApp {
         let deaf = speaking || self.last_tts_end.elapsed() < Duration::from_millis(ECHO_TAIL_MS);
         let mut finals = vec![];
         if let Some(l) = &self.listener {
+            l.ptt_active.store(PTT_HELD.load(Ordering::Relaxed), Ordering::Relaxed);
             let want_muted = !self.mic_on || deaf;
             if l.muted.swap(want_muted, Ordering::SeqCst) != want_muted {
                 // muting or un-muting: forget any half-heard words
@@ -1119,6 +1169,7 @@ impl GlideApp {
             self.partial.clear();
             self.ctx.request_repaint_after(Duration::from_millis(120));
         }
+        let hot_follow_up = self.follow_up_until.map(|t| Instant::now() < t).unwrap_or(false);
         for (f, conf) in finals {
             let said: Vec<&str> = self.said_recent.iter().filter(|(w, _)| w.elapsed() < Duration::from_secs(30)).map(|(_, t)| t.as_str()).collect();
             if said.iter().any(|t| echo(&f, t)) {
@@ -1127,9 +1178,10 @@ impl GlideApp {
             }
             let pending = self.sh.pending_ok.lock().unwrap().is_some();
             let busy = self.sh.busy.load(Ordering::SeqCst);
-            match heard(&f, conf, pending, busy) {
+            match heard_with_mode(&f, conf, pending, busy, self.s.voice_mode, hot_follow_up) {
                 Some(text) => {
-                    self.voice_next = true;
+                    earcon::play(Earcon::Wake, self.s.earcons);
+                    self.voice_next = self.s.voice_mode == VoiceMode::AlwaysOn && !hot_follow_up;
                     self.submit(text);
                     self.voice_next = false;
                 }
@@ -1150,7 +1202,7 @@ impl GlideApp {
         }
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        if self.s.voice_enabled && !self.mic_on && stt::ready(&self.s.stt_dir()).is_ok() {
+        if self.s.voice_enabled && !self.mic_on && stt::ready_for(&self.s).is_ok() {
             self.set_mic(true);
         }
     }
@@ -1188,7 +1240,8 @@ impl GlideApp {
     }
 
     /// The small label under the cloud when idle: (kind, text). Kinds: 0 dot
-    /// green, 1 check, 2 voice, 3 note, 4 failed, 5 download, 6 partial words.
+    /// green, 1 check, 2 voice, 3 note, 4 failed, 5 download, 6 partial words,
+    /// 7 clickable proactive suggestion, 8 live timer countdown.
     fn chip(&self) -> Option<(u8, String)> {
         if self.dl_running {
             let p = self.dl.lock().unwrap().clone();
@@ -1197,6 +1250,11 @@ impl GlideApp {
         }
         if !self.partial.is_empty() {
             return Some((6, crate::plan::clip(&self.partial, 60)));
+        }
+        if let Some((sug, at)) = &self.proactive_sug {
+            if at.elapsed() < Duration::from_secs(8) {
+                return Some((7, format!("Click to {}", sug.label)));
+            }
         }
         if let Some((t, m)) = &self.done_at {
             if t.elapsed() < Duration::from_millis(2600) {
@@ -1212,10 +1270,23 @@ impl GlideApp {
         if self.tts.speaking.load(Ordering::Relaxed) {
             return Some((2, "Speaking".into()));
         }
+        if let Some((secs, label)) = crate::proactive::next_timer() {
+            let m = secs / 60;
+            let s = secs % 60;
+            return Some((8, format!("{m:02}:{s:02} · {}", crate::plan::clip(&label, 24))));
+        }
         if let Some(q) = self.queue.front() {
             return Some((3, format!("Next: {}", crate::plan::clip(q, 50))));
         }
         if self.mic_on {
+            if self.s.voice_mode == VoiceMode::PushToTalk {
+                let held = PTT_HELD.load(Ordering::Relaxed);
+                return Some((0, if held { "Listening (PTT)".into() } else { format!("Hold {}", pretty_key(&self.s.ptt_key)) }));
+            }
+            if self.s.voice_mode == VoiceMode::WakeWord {
+                let hot = self.follow_up_until.map(|t| Instant::now() < t).unwrap_or(false);
+                return Some((0, if hot { "Listening (follow-up)".into() } else { "Say \"Hey Glide\"".into() }));
+            }
             return Some((0, "Listening".into()));
         }
         None
@@ -1225,7 +1296,7 @@ impl GlideApp {
         let Some((kind, text)) = self.chip() else { return CLOUD.x };
         let font = egui::FontId::proportional(13.0);
         let w = ctx.fonts_mut(|f| f.layout_no_wrap(text, font, pal().text).size().x);
-        let extra = if kind == 0 || kind == 6 { 26.0 } else { 0.0 };
+        let extra = if kind == 0 || kind == 6 || kind == 7 { 26.0 } else { 0.0 };
         (w + 14.0 + 16.0 + extra + 14.0).clamp(96.0, 440.0)
     }
 
@@ -1276,20 +1347,41 @@ impl GlideApp {
                 let pts: Vec<egui::Pos2> = (0..=10).map(|k| egui::pos2(ix, cy) + egui::vec2((t * 6.0 + k as f32 * 0.25).cos(), (t * 6.0 + k as f32 * 0.25).sin()) * 5.0).collect();
                 p.add(egui::Shape::line(pts, egui::Stroke::new(1.6, pal().accent)));
             }
-            3 => {
-                p.circle_filled(egui::pos2(ix, cy), 3.5, pal().accent);
+            3 | 7 => {
+                p.circle_filled(egui::pos2(ix, cy), 4.0, pal().teal);
+            }
+            8 => {
+                p.circle_stroke(egui::pos2(ix, cy), 5.5, egui::Stroke::new(1.4, pal().accent));
+                p.line_segment([egui::pos2(ix, cy), egui::pos2(ix, cy - 3.0)], egui::Stroke::new(1.3, pal().accent));
+                p.line_segment([egui::pos2(ix, cy), egui::pos2(ix + 2.5, cy)], egui::Stroke::new(1.3, pal().accent));
             }
             _ => paint_core(&p, egui::pos2(ix, cy), 6.0, t, lv0, self.mic_on, false, false, false),
         }
         let col = match kind {
             4 => RED,
-            6 => pal().teal,
+            6 | 7 => pal().teal,
             _ => ISL_TEXT,
         };
         let font = egui::FontId::proportional(13.0);
         let g = p.layout_no_wrap(text, font, col);
         let tx = ix + 12.0;
         p.galley(egui::pos2(tx, cy - g.size().y / 2.0), g, col);
+        if kind == 7 {
+            let act_r = egui::Rect::from_min_max(r.min, egui::pos2(r.right() - 28.0, r.bottom()));
+            if ui.interact(act_r, egui::Id::new("chip-proactive"), egui::Sense::click()).on_hover_text("Run this quick action").clicked() {
+                if let Some((sug, _)) = self.proactive_sug.take() {
+                    self.submit(sug.prompt);
+                }
+            }
+            let br = egui::Rect::from_center_size(egui::pos2(r.right() - 15.0, cy), egui::vec2(20.0, 20.0));
+            let resp = ui.interact(br, egui::Id::new("chip-dismiss"), egui::Sense::click());
+            p.circle_filled(br.center(), 9.0, if resp.hovered() { Color32::from_white_alpha(40) } else { Color32::from_white_alpha(18) });
+            p.line_segment([br.center() + egui::vec2(-3.0, -3.0), br.center() + egui::vec2(3.0, 3.0)], egui::Stroke::new(1.4, ISL_TEXT));
+            p.line_segment([br.center() + egui::vec2(-3.0, 3.0), br.center() + egui::vec2(3.0, -3.0)], egui::Stroke::new(1.4, ISL_TEXT));
+            if resp.on_hover_text("Dismiss").clicked() {
+                self.proactive_sug = None;
+            }
+        }
         // a small square that turns the mic off
         if kind == 0 || kind == 6 {
             let br = egui::Rect::from_center_size(egui::pos2(r.right() - 17.0, cy), egui::vec2(22.0, 22.0));
@@ -1692,9 +1784,11 @@ impl GlideApp {
             self.set_mic(false);
             return;
         }
-        if stt::ready(&self.s.stt_dir()).is_err() && !self.dl_running {
-            self.start_voice_download(false);
-            return;
+        if stt::ready_for(&self.s).is_err() && !self.dl_running {
+            if matches!(self.s.stt_engine, SttEngine::VoskSmall | SttEngine::VoskLarge | SttEngine::WhisperLocal) {
+                self.start_voice_download(false);
+                return;
+            }
         }
         self.s.voice_enabled = true;
         self.set_mic(true);
@@ -1945,6 +2039,7 @@ impl GlideApp {
                     Tab::Models => self.tab_models(ui),
                     Tab::Keys => self.tab_keys(ui),
                     Tab::Voice => card(ui, "Voice", "", |ui| self.tab_voice(ui)),
+                    Tab::Memory => self.tab_memory(ui),
                     Tab::Behavior => card(ui, "Behavior", "", |ui| self.tab_behavior(ui)),
                     Tab::Theme => self.tab_theme(ui),
                     Tab::Usage => card(ui, "Usage and prices", "Fill in prices so the cost meter and daily cap are accurate.", |ui| self.tab_usage(ui)),
@@ -1968,7 +2063,7 @@ impl GlideApp {
         let pname = self.s.provider(&self.s.main.provider).map(|p| p.name.clone()).unwrap_or_else(|| self.s.main.provider.clone());
         let model = if self.s.main.model.trim().is_empty() { "no model chosen".to_string() } else { self.s.main.model.clone() };
         let key_ok = !self.main_key_missing();
-        let voice_ok = stt::ready(&self.s.stt_dir()).is_ok();
+        let voice_ok = stt::ready_for(&self.s).is_ok();
         let mut go: Option<Tab> = None;
         let mut download = false;
         let mut mic = false;
@@ -2094,17 +2189,34 @@ impl GlideApp {
         }
         keys::set_global(self.ks.clone());
         PAUSE_ON_USER.store(self.s.pause_on_user, Ordering::Relaxed);
+        crate::apps::CHROMIUM_A11Y.store(self.s.chromium_a11y, Ordering::Relaxed);
+        crate::proactive::PROACTIVE_ENABLED.store(self.s.proactive_enabled, Ordering::Relaxed);
+        crate::proactive::CLIPBOARD_PROACTIVE.store(self.s.proactive_clipboard, Ordering::Relaxed);
+        *PTT_KEY.lock().unwrap() = self.s.ptt_key.clone();
         if let Err(e) = crate::autostart::set(self.s.autostart) {
             msg = format!("Saved, but couldn't change start-up: {e}");
         }
         self.register_hotkey();
         self.tts = Tts::from_settings(&self.s);
+        // restart STT listener cleanly so engine / voice-mode changes take effect immediately
+        if self.listener.is_some() {
+            let was_on = self.mic_on;
+            self.listener = None;
+            self.mic_on = false;
+            if was_on && stt::ready_for(&self.s).is_ok() {
+                self.set_mic(true);
+            }
+        }
         self.notice = Some((msg, Instant::now()));
     }
 
     fn model_picker(&mut self, ui: &mut egui::Ui, which: &str) {
         let providers: Vec<(String, String)> = self.s.providers.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
-        let mref: &mut ModelRef = if which == "main" { &mut self.s.main } else { &mut self.s.decision };
+        let mref: &mut ModelRef = match which {
+            "main" => &mut self.s.main,
+            "quick" => &mut self.s.quick,
+            _ => &mut self.s.decision,
+        };
         let mut fetch = None;
         egui::Grid::new(format!("mp{which}")).num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             ui.label("Provider");
@@ -2153,7 +2265,14 @@ impl GlideApp {
     }
 
     fn tab_models(&mut self, ui: &mut egui::Ui) {
-        card(ui, "Main model", "Plans the steps. Called once per plan, not once per click.", |ui| self.model_picker(ui, "main"));
+        card(ui, "Main model", "Plans multi-step computer tasks. Called once per plan, not once per click.", |ui| self.model_picker(ui, "main"));
+        card(ui, "Quick model (optional)", "Ultra-fast, cheap model for Q&A and summaries (e.g. Groq Llama / Gemini Flash-Lite). Leave blank to use Main.", |ui| {
+            self.model_picker(ui, "quick");
+            if !self.s.quick.model.is_empty() && ui.small_button("Reset to Main model").clicked() {
+                self.s.quick.provider.clear();
+                self.s.quick.model.clear();
+            }
+        });
         card(ui, "Decision model", "Checks each step and finds buttons for a fraction of the cost. Off means the main model does everything.", |ui| {
             egui::ComboBox::from_id_salt("dk").selected_text(self.s.decision_kind.label()).width(ui.available_width().min(300.0)).show_ui(ui, |ui| {
                 for k in DecisionKind::ALL {
@@ -2291,10 +2410,63 @@ impl GlideApp {
     }
 
     fn tab_voice(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.s.voice_enabled, "Listen with the microphone (English, runs on this computer)");
+        ui.checkbox(&mut self.s.voice_enabled, "Listen with the microphone");
         ui.checkbox(&mut self.s.speak_replies, "Speak replies out loud");
         ui.checkbox(&mut self.s.speak_progress, "Also say each step (the mic can't hear you while Glide talks)");
-        ui.add_space(4.0);
+        ui.checkbox(&mut self.s.earcons, "Play subtle sound cues (wake, done, review, timers)");
+        ui.add_space(6.0);
+        egui::Grid::new("sttcfg").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("Speech recognition");
+            egui::ComboBox::from_id_salt("stte").width(320.0).selected_text(self.s.stt_engine.label()).show_ui(ui, |ui| {
+                for e in SttEngine::ALL {
+                    ui.selectable_value(&mut self.s.stt_engine, e, e.label());
+                }
+            });
+            ui.end_row();
+            ui.label("Activation mode");
+            egui::ComboBox::from_id_salt("vmode").width(320.0).selected_text(self.s.voice_mode.label()).show_ui(ui, |ui| {
+                for m in VoiceMode::ALL {
+                    ui.selectable_value(&mut self.s.voice_mode, m, m.label());
+                }
+            });
+            ui.end_row();
+            if self.s.voice_mode == VoiceMode::PushToTalk {
+                ui.label("Push-to-talk key");
+                ui.add(egui::TextEdit::singleline(&mut self.s.ptt_key).desired_width(140.0).hint_text("f9, f8, alt_r, ctrl_r"));
+                ui.end_row();
+            }
+            if self.s.voice_mode == VoiceMode::WakeWord {
+                ui.label("Follow-up window (s)");
+                ui.add(egui::Slider::new(&mut self.s.follow_up_secs, 0..=30));
+                ui.end_row();
+            }
+            if self.s.stt_engine == SttEngine::WhisperLocal {
+                ui.label("Whisper model");
+                egui::ComboBox::from_id_salt("wmod").width(220.0).selected_text(&self.s.whisper_model).show_ui(ui, |ui| {
+                    for m in ["ggml-tiny.en.bin", "ggml-base.en.bin", "ggml-small.en.bin"] {
+                        ui.selectable_value(&mut self.s.whisper_model, m.to_string(), m);
+                    }
+                });
+                ui.end_row();
+            }
+            if self.s.stt_engine == SttEngine::WhisperCloud {
+                let providers: Vec<(String, String)> = self.s.providers.iter().filter(|p| p.wire == Wire::OpenAi).map(|p| (p.id.clone(), p.name.clone())).collect();
+                let cur = providers.iter().find(|p| p.0 == self.s.cloud_stt_provider).map(|p| p.1.clone()).unwrap_or(self.s.cloud_stt_provider.clone());
+                ui.label("Cloud STT provider");
+                egui::ComboBox::from_id_salt("csttp").selected_text(cur).width(220.0).show_ui(ui, |ui| {
+                    for (id, name) in &providers {
+                        if ui.selectable_value(&mut self.s.cloud_stt_provider, id.clone(), name).clicked() {
+                            self.s.cloud_stt_model = if id == "groq" { "whisper-large-v3-turbo".into() } else { "gpt-4o-mini-transcribe".into() };
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Cloud STT model");
+                ui.add(egui::TextEdit::singleline(&mut self.s.cloud_stt_model).desired_width(220.0));
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label("Voice");
             egui::ComboBox::from_id_salt("tts").width(300.0).selected_text(tts_label(self.s.tts_engine)).show_ui(ui, |ui| {
@@ -2383,6 +2555,83 @@ impl GlideApp {
         }
     }
 
+    fn tab_memory(&mut self, ui: &mut egui::Ui) {
+        card(ui, "Personal profile", "Glide includes this lightly in its context so it knows your name and preferences.", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Your name");
+                let r = ui.add(egui::TextEdit::singleline(&mut self.mem_name_buf).desired_width(180.0).hint_text("e.g. Niloy"));
+                paste_menu(&r, &mut self.mem_name_buf);
+                if ui.button("Set").clicked() {
+                    crate::memory::set_user_name(&self.mem_name_buf);
+                    self.notice = Some(("Saved name".into(), Instant::now()));
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.mem_fact_buf).desired_width(340.0).hint_text("Add a fact (e.g. I prefer Brave browser)"));
+                paste_menu(&r, &mut self.mem_fact_buf);
+                if ui.add(egui::Button::new(RichText::new("Remember").color(Color32::WHITE)).fill(pal().accent)).clicked() && !self.mem_fact_buf.trim().is_empty() {
+                    crate::memory::remember(&self.mem_fact_buf);
+                    self.mem_fact_buf.clear();
+                }
+            });
+            let mem = crate::memory::snapshot();
+            if mem.facts.is_empty() {
+                ui.label(RichText::new("No saved facts yet. Say \"remember that ...\" anytime.").small().color(pal().muted));
+            } else {
+                ui.add_space(4.0);
+                let mut del = None;
+                for (i, f) in mem.facts.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("• {}", f.text)).color(pal().text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Forget").clicked() {
+                                del = Some(i);
+                            }
+                        });
+                    });
+                }
+                if let Some(i) = del {
+                    crate::memory::remove_index(i);
+                }
+            }
+        });
+
+        let mut run_routine: Option<String> = None;
+        let mut del_routine: Option<String> = None;
+        card(ui, "Zero-cost routines", "Learned workflows replay in <100 ms with zero AI tokens. Say \"save that as <name>\" after any task.", |ui| {
+            ui.checkbox(&mut self.s.auto_learn_routines, "Automatically learn repeated multi-step tasks");
+            let list = crate::skills::list();
+            if list.is_empty() {
+                ui.label(RichText::new("No routines saved yet.").small().color(pal().muted));
+            } else {
+                ui.add_space(4.0);
+                for r in &list {
+                    ui.horizontal(|ui| {
+                        let tag = if r.auto_learned { "auto" } else { "saved" };
+                        ui.label(RichText::new(&r.name).strong().color(pal().text));
+                        ui.label(RichText::new(format!("({} steps · {} hits · {tag})", r.actions.len(), r.hits)).small().color(pal().muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Delete").clicked() {
+                                del_routine = Some(r.name.clone());
+                            }
+                            if ui.small_button("Run").clicked() {
+                                run_routine = Some(r.triggers.first().cloned().unwrap_or_else(|| r.name.clone()));
+                            }
+                        });
+                    });
+                }
+            }
+        });
+        if let Some(n) = del_routine {
+            crate::skills::remove(&n);
+        }
+        if let Some(trig) = run_routine {
+            self.view = View::Pill;
+            self.submit(trig);
+        }
+    }
+
     fn tab_behavior(&mut self, ui: &mut egui::Ui) {
         egui::Grid::new("beh").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             ui.label("Hotkey");
@@ -2422,7 +2671,14 @@ impl GlideApp {
         ui.checkbox(&mut self.s.pause_on_user, "Pause while I click or type (moving the mouse never pauses it)");
         ui.checkbox(&mut self.s.autostart, "Start Glide when I sign in (it waits quietly at the top of the screen)");
         ui.checkbox(&mut self.s.use_accessibility, "Read buttons and fields from the screen (fewer screenshots, cheaper)");
+        ui.checkbox(&mut self.s.chromium_a11y, "Auto-enable accessibility when launching Chrome / Brave / Edge");
         ui.checkbox(&mut self.s.screenshot_only_when_needed, "Send screenshots only when needed");
+        ui.checkbox(&mut self.s.som_tags, "Set-of-Mark numbered tags on screenshots (much higher click accuracy)");
+        ui.checkbox(&mut self.s.diff_crop, "Crop unchanged areas of screenshots (fewer vision tokens)");
+        ui.checkbox(&mut self.s.proactive_enabled, "Proactive timers, reminders and window watchers");
+        if self.s.proactive_enabled {
+            ui.checkbox(&mut self.s.proactive_clipboard, "Offer 1-click Island pills when errors or long text are copied (0 tokens until clicked)");
+        }
         ui.checkbox(&mut self.s.allow_shell, "Allow terminal commands");
         if self.s.allow_shell {
             ui.checkbox(&mut self.s.shell_without_asking, "Run harmless terminal commands without asking (risky ones always ask)");
@@ -2551,9 +2807,12 @@ const VERBS: &[&str] = &[
 
 const ASKS: &[&str] = &["can", "could", "would", "will", "please", "what", "what's", "whats", "how", "why", "when", "where", "who", "which", "is", "are", "do", "does", "i", "let's", "lets"];
 
-/// Decide whether a finished voice phrase is a request for Glide. Returns the
-/// text to act on, or None for mumbles, single stray words and chatter.
+/// Decide whether a finished voice phrase is a request for Glide.
 fn heard(text: &str, conf: f32, pending: bool, busy: bool) -> Option<String> {
+    heard_with_mode(text, conf, pending, busy, VoiceMode::AlwaysOn, false)
+}
+
+fn heard_with_mode(text: &str, conf: f32, pending: bool, busy: bool, mode: VoiceMode, hot_follow_up: bool) -> Option<String> {
     let mut orig = text.trim();
     let mut l = orig.to_lowercase();
     // "hey glide, open firefox": a wake phrase makes the rest a request
@@ -2578,6 +2837,13 @@ fn heard(text: &str, conf: f32, pending: bool, busy: bool) -> Option<String> {
     if ["stop", "stop it", "cancel", "never mind", "nevermind", "abort", "quit it", "stop stop"].contains(&l.as_str()) {
         return Some(l);
     }
+    if mode == VoiceMode::PushToTalk {
+        // user explicitly held push-to-talk: accept any clear non-empty utterance
+        return if conf >= 0.4 { Some(orig) } else { None };
+    }
+    if mode == VoiceMode::WakeWord && !addressed && !hot_follow_up && !pending {
+        return None;
+    }
     if !busy && crate::local::small_talk(&l).is_some() && conf >= 0.5 {
         return Some(orig);
     }
@@ -2587,7 +2853,7 @@ fn heard(text: &str, conf: f32, pending: bool, busy: bool) -> Option<String> {
     if conf < 0.55 || (words.len() <= 3 && conf < 0.7) {
         return None;
     }
-    if addressed {
+    if addressed || hot_follow_up {
         return Some(orig);
     }
     let verb = words.iter().take(5).any(|w| VERBS.contains(w));
@@ -2688,6 +2954,14 @@ fn start_watchers(sh: Arc<Shared>, ctx: egui::Context, bg: Sender<Bg>) {
                 let ours = PANEL_FOCUSED.load(Ordering::Relaxed) || PANEL_HOVERED.load(Ordering::Relaxed);
                 let mut user = false;
                 match ev.event_type {
+                    rdev::EventType::KeyPress(k) if !injected && matches_ptt_key(k) => {
+                        PTT_HELD.store(true, Ordering::Relaxed);
+                        ctx.request_repaint();
+                    }
+                    rdev::EventType::KeyRelease(k) if matches_ptt_key(k) => {
+                        PTT_HELD.store(false, Ordering::Relaxed);
+                        ctx.request_repaint();
+                    }
                     rdev::EventType::KeyPress(rdev::Key::Escape) if !injected => {
                         if now - last_esc < 1000 {
                             sh.stop.store(true, Ordering::SeqCst);
@@ -2714,6 +2988,22 @@ fn start_watchers(sh: Arc<Shared>, ctx: egui::Context, bg: Sender<Bg>) {
                 crate::log::warn(&format!("keyboard/mouse watcher unavailable ({e:?}); use the Stop button"));
             }
         });
+    }
+}
+
+fn matches_ptt_key(k: rdev::Key) -> bool {
+    let want = PTT_KEY.lock().unwrap().trim().to_lowercase();
+    match want.as_str() {
+        "f8" => k == rdev::Key::F8,
+        "f9" | "" => k == rdev::Key::F9,
+        "f10" => k == rdev::Key::F10,
+        "f12" => k == rdev::Key::F12,
+        "alt_r" | "right_alt" | "altgr" => k == rdev::Key::AltGr,
+        "ctrl_r" | "right_ctrl" | "control_r" => k == rdev::Key::ControlRight,
+        "scroll_lock" | "scrolllock" => k == rdev::Key::ScrollLock,
+        "pause" => k == rdev::Key::Pause,
+        "insert" => k == rdev::Key::Insert,
+        _ => false,
     }
 }
 
@@ -2966,6 +3256,10 @@ fn paint_tab_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
                 .collect();
             p.add(egui::Shape::line(arc, st));
             p.line_segment([c + egui::vec2(0.0, 5.0), c + egui::vec2(0.0, 7.0)], st);
+        }
+        Tab::Memory => {
+            p.circle_stroke(c + egui::vec2(-2.0, -1.0), 4.5, st);
+            p.circle_stroke(c + egui::vec2(2.5, 1.5), 4.0, st);
         }
         Tab::Behavior => {
             for (dy, x) in [(-3.5, 2.5), (3.5, -2.5)] {
@@ -3284,5 +3578,15 @@ mod voice_tests {
         assert!(!echo("open firefox", "Opening Files"));
         assert!(!echo("close firefox", "Opening Firefox"));
         assert!(echo("typing hello sam", "Typing \"hello Sam\""));
+    }
+
+    #[test]
+    fn respects_wake_word_follow_up_and_ptt_modes() {
+        // WakeWord ignores non-addressed speech when cold, accepts when addressed or in hot follow-up window
+        assert!(heard_with_mode("open firefox", 0.95, false, false, VoiceMode::WakeWord, false).is_none());
+        assert_eq!(heard_with_mode("hey glide open firefox", 0.95, false, false, VoiceMode::WakeWord, false).as_deref(), Some("open firefox"));
+        assert_eq!(heard_with_mode("click the second one", 0.85, false, false, VoiceMode::WakeWord, true).as_deref(), Some("click the second one"));
+        // PushToTalk accepts short explicit utterances
+        assert_eq!(heard_with_mode("summarize", 0.75, false, false, VoiceMode::PushToTalk, false).as_deref(), Some("summarize"));
     }
 }

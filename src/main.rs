@@ -8,15 +8,19 @@ mod autostart;
 mod config;
 mod cursor;
 mod decision;
+mod guide;
 mod input;
 mod keys;
 mod local;
 mod lock;
 mod log;
+mod memory;
 mod plan;
+mod proactive;
 mod providers;
 mod safety;
 mod screen;
+mod skills;
 mod ui;
 mod usage;
 mod voice;
@@ -35,6 +39,8 @@ Usage:
   glide windows             list open windows
   glide elements            list buttons and fields in the active window
   glide apps                list apps Glide can open
+  glide routines            list saved zero-cost routines
+  glide memory              list saved personal memory facts
   glide say \"<text>\"        speak with the configured voice
   glide listen              print what the microphone hears (Ctrl+C to stop)
   glide download-voice      download the local speech files
@@ -99,6 +105,31 @@ fn main() {
         Some("apps") => {
             for a in apps::index() {
                 println!("{:<40} {}", a.name, a.exec);
+            }
+            Ok(())
+        }
+        Some("routines") => {
+            let list = skills::list();
+            if list.is_empty() {
+                println!("No saved routines yet. Say 'save that as <name>' after a task.");
+            } else {
+                for r in list {
+                    println!("{:<24} triggers={:?}  steps={}  hits={}", r.name, r.triggers, r.actions.len(), r.hits);
+                }
+            }
+            Ok(())
+        }
+        Some("memory") => {
+            let m = memory::snapshot();
+            if !m.user_name.is_empty() {
+                println!("name: {}", m.user_name);
+            }
+            if m.facts.is_empty() {
+                println!("No saved memory facts yet.");
+            } else {
+                for f in m.facts {
+                    println!("- {}", f.text);
+                }
             }
             Ok(())
         }
@@ -246,7 +277,7 @@ fn run_cli(task: &str) -> Result<()> {
 
 fn listen() -> Result<()> {
     let s = config::Settings::load();
-    let l = voice::stt::start(&s.stt_dir(), Arc::new(|| {}))?;
+    let l = voice::stt::start_with_settings(&s, Arc::new(|| {}))?;
     eprintln!("listening… (Ctrl+C to stop)");
     for h in l.rx.iter() {
         match h {
@@ -284,11 +315,13 @@ fn selftest() -> Result<()> {
         println!("{} accessibility: {} elements in active window in {} ms", ok(!e.is_empty()), e.len(), t.elapsed().as_millis());
     }
     println!("{} apps found: {}", ok(!apps::index().is_empty()), apps::index().len());
-    println!("{} speech recognizer: {}", ok(voice::stt::ready(&s.stt_dir()).is_ok()), voice::stt::ready(&s.stt_dir()).err().map(|e| e.to_string()).unwrap_or("ready".into()));
+    println!("{} speech recognizer ({}): {}", ok(voice::stt::ready_for(&s).is_ok()), s.stt_engine.label(), voice::stt::ready_for(&s).err().map(|e| e.to_string()).unwrap_or("ready".into()));
     println!("{} piper voice: {}", ok(voice::models::piper_exe().exists() && voice::models::voice_model(&s.piper_voice).exists()), voice::models::voice_dir().display());
     let nkeys: usize = ks.providers.values().map(|v| v.len()).sum();
     println!("{} keys: {} across {} providers", ok(nkeys > 0), nkeys, ks.providers.values().filter(|v| !v.is_empty()).count());
-    println!("     main model {}/{}, decision {} {}/{}", s.main.provider, s.main.model, s.decision_kind.label(), s.decision.provider, s.decision.model);
+    let q = s.quick_model();
+    println!("     main {}/{}, quick {}/{}, decision {} {}/{}", s.main.provider, s.main.model, q.provider, q.model, s.decision_kind.label(), s.decision.provider, s.decision.model);
+    println!("     routines: {}, memory facts: {}", skills::list().len(), memory::snapshot().facts.len());
     println!("     wayland: {}, compositor: {}", screen::is_wayland(), wm::compositor_running());
     Ok(())
 }

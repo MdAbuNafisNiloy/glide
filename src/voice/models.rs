@@ -16,9 +16,41 @@ use std::sync::{Arc, Mutex};
 
 pub const VOSK_VER: &str = "0.3.45";
 pub const VOSK_MODEL: &str = "vosk-model-small-en-us-0.15";
+pub const VOSK_MODEL_LARGE: &str = "vosk-model-en-us-0.22";
 
 pub fn voice_dir() -> PathBuf {
     data_dir().join("voice")
+}
+
+pub fn whisper_dir() -> PathBuf {
+    voice_dir().join("whisper")
+}
+
+/// Find whisper.cpp CLI binary (local download or on PATH).
+pub fn whisper_exe() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["whisper-cli.exe", "main.exe", "whisper.exe"]
+    } else {
+        &["whisper-cli", "whisper-cpp", "whisper"]
+    };
+    for n in names {
+        let p = whisper_dir().join(n);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for n in names {
+        let bare = n.trim_end_matches(".exe");
+        if crate::apps::which(bare) {
+            return Some(PathBuf::from(bare));
+        }
+    }
+    None
+}
+
+pub fn whisper_model_path(model: &str) -> PathBuf {
+    let name = if model.trim().is_empty() { "ggml-base.en.bin" } else { model.trim() };
+    whisper_dir().join(name)
 }
 
 pub fn vosk_lib_path() -> PathBuf {
@@ -69,23 +101,44 @@ pub enum Kind {
     Piper,
     /// single file saved into voice/voices
     File,
+    /// single file saved into voice/whisper
+    WhisperFile,
 }
 
 pub fn items(s: &crate::config::Settings, with_piper: bool) -> Vec<Item> {
     let mut v = vec![];
-    let lib_zip = if cfg!(windows) { format!("vosk-win64-{VOSK_VER}.zip") } else { format!("vosk-linux-x86_64-{VOSK_VER}.zip") };
-    v.push(Item {
-        what: "speech recognizer library",
-        url: format!("https://github.com/alphacep/vosk-api/releases/download/v{VOSK_VER}/{lib_zip}"),
-        done: |_| vosk_lib_path().exists(),
-        kind: Kind::VoskLib,
-    });
-    v.push(Item {
-        what: "English speech model (40 MB)",
-        url: format!("https://alphacephei.com/vosk/models/{VOSK_MODEL}.zip"),
-        done: |s| s.stt_dir().join("am").exists() || s.stt_dir().join("conf").exists(),
-        kind: Kind::Zip,
-    });
+    match s.stt_engine {
+        crate::config::SttEngine::VoskSmall | crate::config::SttEngine::VoskLarge => {
+            let lib_zip = if cfg!(windows) { format!("vosk-win64-{VOSK_VER}.zip") } else { format!("vosk-linux-x86_64-{VOSK_VER}.zip") };
+            v.push(Item {
+                what: "speech recognizer library",
+                url: format!("https://github.com/alphacep/vosk-api/releases/download/v{VOSK_VER}/{lib_zip}"),
+                done: |_| vosk_lib_path().exists(),
+                kind: Kind::VoskLib,
+            });
+            let (label, model) = if s.stt_engine == crate::config::SttEngine::VoskLarge {
+                ("English accurate speech model (1.8 GB)", VOSK_MODEL_LARGE)
+            } else {
+                ("English speech model (40 MB)", VOSK_MODEL)
+            };
+            v.push(Item {
+                what: label,
+                url: format!("https://alphacephei.com/vosk/models/{model}.zip"),
+                done: |s| s.stt_dir().join("am").exists() || s.stt_dir().join("conf").exists(),
+                kind: Kind::Zip,
+            });
+        }
+        crate::config::SttEngine::WhisperLocal => {
+            let model = if s.whisper_model.trim().is_empty() { "ggml-base.en.bin" } else { s.whisper_model.trim() };
+            v.push(Item {
+                what: "Whisper English model",
+                url: format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{model}"),
+                done: |s| whisper_model_path(&s.whisper_model).exists(),
+                kind: Kind::WhisperFile,
+            });
+        }
+        crate::config::SttEngine::WhisperCloud => {}
+    }
     if with_piper {
         let p = if cfg!(windows) { "piper_windows_amd64.zip" } else { "piper_linux_x86_64.tar.gz" };
         v.push(Item {
@@ -162,6 +215,12 @@ pub fn download(s: &crate::config::Settings, with_piper: bool, prog: Arc<Mutex<P
             Kind::File => {
                 let name = it.url.rsplit('/').next().unwrap_or("file");
                 let d = voice_dir().join("voices");
+                std::fs::create_dir_all(&d)?;
+                std::fs::write(d.join(name), &bytes)?;
+            }
+            Kind::WhisperFile => {
+                let name = it.url.rsplit('/').next().unwrap_or("ggml-base.en.bin");
+                let d = whisper_dir();
                 std::fs::create_dir_all(&d)?;
                 std::fs::write(d.join(name), &bytes)?;
             }

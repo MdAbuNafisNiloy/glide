@@ -1,6 +1,6 @@
 [package]
 name = "glide"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Glide: an open-source, voice-driven assistant that uses your computer for you"
 license = "MIT"

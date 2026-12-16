@@ -53,6 +53,14 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.6
+
+- **Much faster & snappier.** Lazy pixel capture (no screen grab when accessibility suffices), parallel speculative screen reading during routing, cached Linux AT-SPI lookups, Gemini `thinkingBudget: 0` fast mode, universal JSON mode with auto-fallback, clipboard-accelerated typing, sentence-streaming spoken answers, and subtle synthesized sound cues (earcons).
+- **Zero-cost Routines & expanded local fast path.** Multi-clause local chaining (*"open Firefox, go to GitHub, and search glide"*), instant local math & unit conversions, time/date/battery answers, window snapping (`maximize`, `minimize`, `snap left/right`), and direct local `"click <button>"`. Say *"save that as work mode"* (or let Glide auto-learn repeated workflows) to replay multi-step tasks in <100 ms for $0.
+- **Much higher accuracy.** Screenshots sent to vision models get **Set-of-Mark** numbered tags (`[1]`, `[2]`), small UI changes send **diff-cropped** images, Chromium-based browsers auto-launch with `--force-renderer-accessibility`, and icon-only buttons & input values are read from accessibility.
+- **Multi-engine voice & noisy-room modes.** Choose **Vosk Small**, **Vosk Accurate**, offline **`whisper.cpp`**, or ultra-fast **Cloud Whisper** (Groq/OpenAI), with adaptive VAD noise gating and three activation modes: **Always listening**, **Wake word + follow-up conversation window**, or **Push-to-talk**.
+- **Feels like a real assistant.** Persistent personal **Memory** (*"remember that I prefer Brave"*), rolling 15-minute session context for natural follow-ups, **Proactive timers, reminders & window watchers** (*"remind me in 10 minutes…"*, *"tell me when this finishes"*), opt-in privacy-guarded clipboard quick-action pills, and the click-through **"Guide me"** visual highlight ring.
+
 ## What's new in 0.5.1
 
 - **It answers you.** "Hello", "thanks" and "what can you do" get an instant

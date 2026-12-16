@@ -3,7 +3,17 @@
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+
+/// Launch Chromium-based browsers with --force-renderer-accessibility so web UI
+/// elements appear in the accessibility tree without needing screenshots.
+pub static CHROMIUM_A11Y: AtomicBool = AtomicBool::new(true);
+
+pub fn is_chromium_like(name: &str, exec: &str) -> bool {
+    let n = format!("{} {}", name.to_lowercase(), exec.to_lowercase());
+    ["chrome", "chromium", "brave", "msedge", "edge", "vivaldi", "opera"].iter().any(|b| n.contains(b))
+}
 
 #[derive(Debug, Clone)]
 pub struct App {
@@ -131,7 +141,9 @@ pub fn site(name: &str) -> Option<String> {
     let n = n.trim_start_matches("the ").trim_end_matches(" website").trim_end_matches(" site").trim();
     let u = match n {
         "youtube" => "https://www.youtube.com",
+        "youtube music" | "yt music" => "https://music.youtube.com",
         "gmail" | "email" | "mail" => "https://mail.google.com",
+        "compose email" | "new email" => "https://mail.google.com/mail/?view=cm",
         "google" => "https://www.google.com",
         "github" => "https://github.com",
         "facebook" => "https://www.facebook.com",
@@ -143,8 +155,11 @@ pub fn site(name: &str) -> Option<String> {
         "telegram" | "telegram web" => "https://web.telegram.org",
         "chatgpt" => "https://chatgpt.com",
         "claude" => "https://claude.ai",
+        "gemini" => "https://gemini.google.com",
         "google drive" | "drive" => "https://drive.google.com",
         "google docs" | "docs" => "https://docs.google.com",
+        "google sheets" | "sheets" => "https://sheets.google.com",
+        "google slides" | "slides" => "https://slides.google.com",
         "google maps" | "maps" => "https://maps.google.com",
         "linkedin" => "https://www.linkedin.com",
         "netflix" => "https://www.netflix.com",
@@ -154,7 +169,18 @@ pub fn site(name: &str) -> Option<String> {
         "calendar" | "google calendar" => "https://calendar.google.com",
         "translate" | "google translate" => "https://translate.google.com",
         "spotify" => "https://open.spotify.com",
+        "notion" => "https://www.notion.so",
+        "figma" => "https://www.figma.com",
+        "linear" => "https://linear.app",
+        "discord" => "https://discord.com/app",
+        "slack" => "https://app.slack.com",
+        "stack overflow" | "stackoverflow" => "https://stackoverflow.com",
         _ => {
+            if let Some(sub) = n.strip_prefix("r/") {
+                if !sub.is_empty() && !sub.contains(' ') {
+                    return Some(format!("https://www.reddit.com/r/{sub}"));
+                }
+            }
             if n.contains('.') && !n.contains(' ') {
                 return Some(normalize_url(n));
             }
@@ -175,6 +201,10 @@ pub fn search_url(engine: &str, q: &str) -> String {
         .collect();
     match norm(engine).as_str() {
         "youtube" => format!("https://www.youtube.com/results?search_query={enc}"),
+        "spotify" => format!("https://open.spotify.com/search/{enc}"),
+        "reddit" => format!("https://www.reddit.com/search/?q={enc}"),
+        "maps" | "google maps" => format!("https://www.google.com/maps/search/{enc}"),
+        "stackoverflow" | "stack overflow" => format!("https://stackoverflow.com/search?q={enc}"),
         "bing" => format!("https://www.bing.com/search?q={enc}"),
         "duckduckgo" | "ddg" => format!("https://duckduckgo.com/?q={enc}"),
         "github" => format!("https://github.com/search?q={enc}"),
@@ -335,6 +365,11 @@ mod platform {
             return Err(anyhow!("empty Exec"));
         }
         let mut c = Command::new(&out[0]);
+        if super::CHROMIUM_A11Y.load(super::Ordering::Relaxed) && super::is_chromium_like(&a.name, &a.exec) {
+            if !out.iter().any(|w| w.contains("force-renderer-accessibility")) {
+                c.arg("--force-renderer-accessibility");
+            }
+        }
         c.args(&out[1..]);
         spawn_detached(c)
     }
@@ -414,8 +449,15 @@ mod platform {
     }
 
     pub fn launch(a: &App, arg: Option<&str>) -> Result<()> {
-        let quoted = arg.map(|x| format!("\"{}\"", x.replace('"', "%22")));
-        shell_open(&a.exec, quoted.as_deref())
+        let mut parts: Vec<String> = vec![];
+        if super::CHROMIUM_A11Y.load(super::Ordering::Relaxed) && super::is_chromium_like(&a.name, &a.exec) {
+            parts.push("--force-renderer-accessibility".into());
+        }
+        if let Some(x) = arg {
+            parts.push(format!("\"{}\"", x.replace('"', "%22")));
+        }
+        let joined = if parts.is_empty() { None } else { Some(parts.join(" ")) };
+        shell_open(&a.exec, joined.as_deref())
     }
 
     pub fn start(target: &str) -> Result<()> {

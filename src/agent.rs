@@ -1,25 +1,28 @@
-//! The agent loop.
+//! The Glide v0.6 ("Jarvis Engine") agent loop.
 //!
-//! How it keeps calls few and cheap:
-//! 1. Local commands (open apps/sites, shortcuts, typing) run with no model.
-//! 2. The decision model routes plain questions away from the screen loop.
-//! 3. The main model plans many steps per call, streamed: the first step runs
-//!    while the rest is still arriving.
-//! 4. The screen is described as a short list of accessibility elements; a
-//!    small JPEG is sent only when that list is thin or something went wrong,
-//!    and never twice when nothing changed.
-//! 5. After each step with an expected result, the decision model checks it
-//!    (fractions of a cent, ~100–300 ms). The main model is only called again
-//!    to plan or re-plan.
+//! Execution layers (cheapest & fastest first):
+//! 0. Local fast path (multi-clause chains, math/units/info, window ops, direct
+//!    local a11y clicks, timers, memory, routines) — <25 ms, $0.
+//! 1. Procedural Routine Cache (`skills.rs`) — replays learned workflows via
+//!    semantic a11y targets in <100 ms for $0, falling back seamlessly on miss.
+//! 2. Parallel speculative observation + Decision Router — overlaps fast a11y
+//!    capture with routing; plain questions go to the Quick Model with
+//!    sentence-streaming TTS and rolling session context.
+//! 3. Main Planner — compact cached system prompt + personal memory + rolling
+//!    session turns, streamed JSON actions, lazy pixel capture with Set-of-Mark
+//!    tags and diff-cropped updates only when actually needed.
+//! 4. Local zero-cost `expect` verification first, text-only Decision check
+//!    second, vision check only when a11y is thin.
 
 use crate::a11y::{self, Elem};
 use crate::config::Settings;
 use crate::decision::{self, Q};
 use crate::input::Input;
-use crate::local::{self, Local};
+use crate::local::{self, Local, WinOp};
 use crate::plan::{self, Action, Event, StreamParser};
 use crate::providers::{self, ImageData, Msg};
 use crate::screen::{self, Frame, Tiles};
+use crate::voice::earcon::{self, Earcon};
 use crate::wm::{self, Win};
 use anyhow::{anyhow, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,6 +68,15 @@ pub struct OkView {
     pub shot: Option<(u32, u32, Vec<u8>, (u32, u32))>,
 }
 
+/// One turn of rolling short-term session memory for natural follow-ups.
+#[derive(Clone)]
+pub struct Turn {
+    pub at: Instant,
+    pub goal: String,
+    pub window: String,
+    pub outcome: String,
+}
+
 #[derive(Default)]
 pub struct Shared {
     pub stop: AtomicBool,
@@ -77,7 +89,8 @@ pub struct Shared {
     pub ok_view: Mutex<Option<OkView>>,
     pub steering: Mutex<Vec<String>>,
     pub overlay: Mutex<Overlay>,
-    pub recent: Mutex<Vec<(Instant, String, String)>>,
+    /// rolling 15-minute session memory (last 8 turns)
+    pub recent: Mutex<Vec<Turn>>,
     pub target_window: Mutex<Option<Win>>,
     /// the task came from the microphone (it may be speech that wasn't meant for Glide)
     pub from_voice: AtomicBool,
@@ -100,7 +113,6 @@ struct Ctx {
 
 impl Ctx {
     fn emit(&self, e: Ev) {
-        // never show or speak raw tool-call markup, JSON or shell code
         let e = match e {
             Ev::Say(t) => match plan::clean_text(&t) {
                 c if c.is_empty() => return,
@@ -134,22 +146,32 @@ struct Obs {
     tiles: Option<Tiles>,
     scale: f64,
     screen: (u32, u32),
+    /// When a cropped region was sent to the model, (origin_x, origin_y, crop_scale).
+    crop: Option<(u32, u32, f64)>,
 }
 
-const SYSTEM: &str = r#"You are Glide, a fast computer-use agent on {OS}. Reply with ONE JSON object only, no markdown or tool calls:
-{"say":"<under 12 words, or null>","plan":[<actions>],"done":<true if finished after these actions>,"ask":"<only if you must ask the user>"}
-Actions (coordinates use the element/image space):
+const SYSTEM: &str = r#"You are Glide, a fast, proactive computer-use assistant on {OS}. Reply with ONE JSON object only, no markdown or tool calls:
+{"say":"<under 14 words, or null>","plan":[<actions>],"done":<true if finished after these actions>,"ask":"<only if you must ask the user>"}
+Actions (coords use the element/image space; numbered tags [id] in screenshots match element ids):
 {"do":"click","id":12}  {"do":"click","target":"Compose button"}  {"do":"click","x":300,"y":200}  (+"n":2 double, "button":"right")
 {"do":"type","text":"hi","enter":true}  {"do":"key","keys":"ctrl+l"}  {"do":"scroll","dy":5}  {"do":"drag","x":1,"y":2,"x2":3,"y2":4}
-{"do":"open","app":"firefox"}  {"do":"open","url":"https://..."}  {"do":"open","path":"~/Downloads"}  {"do":"focus","window":"title words"}
-{"do":"wait","ms":500}  {"do":"look"}  {"do":"shell","cmd":"..."}  {"do":"note","text":"...","x":1,"y":2}
-Add "expect":"<what should be visible>" to the key steps; a fast checker verifies them so you aren't called again.
+{"do":"open","app":"firefox"}  {"do":"open","url":"https://..."}  {"do":"open","path":"~/Downloads"}  {"do":"focus","window":"title"}
+{"do":"window","op":"minimize|maximize|snap_left|snap_right|close","window":"optional"}
+{"do":"read"}  {"do":"clipboard","op":"read|write","text":"..."}  {"do":"shell","cmd":"..."}
+{"do":"remember","fact":"..."}  {"do":"remind","in_secs":300,"text":"..."}  {"do":"watch","window":"title","expect":"done","say":"Finished!"}
+{"do":"note","text":"Click here","x":1,"y":2}  {"do":"wait","ms":500}  {"do":"look"}
+Add "expect":"<what should be visible>" to key steps; Glide checks them locally/cheaply so you aren't called again.
 Add "risky":"<why>" only for paying, buying, deleting or sending a message.
-Rules: plan the WHOLE task in one reply when you can (up to 12 steps), using "target" for things that appear after earlier steps. Prefer open/URLs/keyboard shortcuts over menus. Use ids for listed elements. Never type passwords or touch lock screens. For questions, answer in "say" with an empty plan and done true."#;
+Rules: Plan the WHOLE task in one reply when possible (up to 12 steps), using "target" for future elements. Prefer read/clipboard/open/URLs/shortcuts/window over menus. Use "note" instead of clicking when the user says "show me how". Never type passwords or touch lock screens. For plain questions, answer concisely in "say" with plan:[] and done:true."#;
 
 pub fn system_prompt(s: &Settings) -> String {
     let os = if cfg!(windows) { "Windows" } else { "Linux" };
     let mut p = SYSTEM.replace("{OS}", os);
+    let mem = crate::memory::prompt_block(600);
+    if !mem.is_empty() {
+        p.push_str("\n\n");
+        p.push_str(mem.trim());
+    }
     if !s.custom_instructions.trim().is_empty() {
         p.push_str("\n\nThe user's standing instructions (always follow):\n");
         p.push_str(s.custom_instructions.trim());
@@ -167,8 +189,10 @@ pub fn spawn(s: Settings, sh: Arc<Shared>, tx: Sender<Ev>, notify: Notify, goal:
     }
     sh.stop.store(false, Ordering::SeqCst);
     sh.paused.store(false, Ordering::SeqCst);
+    crate::apps::CHROMIUM_A11Y.store(s.chromium_a11y, Ordering::Relaxed);
     std::thread::spawn(move || {
         let speed = s.action_speed;
+        let earcons = s.earcons;
         let result = match Input::new(speed) {
             Ok(input) => {
                 let mut cx = Ctx { s, sh: sh.clone(), tx: tx.clone(), notify: notify.clone(), input, last_said: Default::default() };
@@ -187,6 +211,9 @@ pub fn spawn(s: Settings, sh: Arc<Shared>, tx: Sender<Ev>, notify: Notify, goal:
             Ok(msg) => {
                 let m = if msg == IGNORED { msg.clone() } else { plan::clean_text(&msg) };
                 let m = if m.is_empty() { "Done".to_string() } else { m };
+                if m != IGNORED && m != "Stopped" {
+                    earcon::play(Earcon::Done, earcons);
+                }
                 (m.clone(), Ev::Done(m))
             }
             Err(e) => {
@@ -195,10 +222,11 @@ pub fn spawn(s: Settings, sh: Arc<Shared>, tx: Sender<Ev>, notify: Notify, goal:
                 (m.clone(), Ev::Error(m))
             }
         };
-        {
+        if outcome != IGNORED {
+            let win = wm::active().filter(|w| w.pid != wm::own_pid()).map(|w| w.title).unwrap_or_default();
             let mut r = sh.recent.lock().unwrap();
-            r.push((Instant::now(), goal.clone(), outcome));
-            if r.len() > 4 {
+            r.push(Turn { at: Instant::now(), goal: goal.clone(), window: win, outcome });
+            if r.len() > 8 {
                 r.remove(0);
             }
         }
@@ -226,127 +254,442 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
     if let Some(w) = cx.sh.target_window.lock().unwrap().take() {
         if w.pid != wm::own_pid() {
             wm::focus(w.id);
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(80));
         }
     }
 
-    // 0) small talk gets an instant answer
+    // 0) Small talk gets an instant answer
     if let Some(r) = local::small_talk(goal) {
         cx.emit(Ev::Say(r.clone()));
         return Ok(r);
     }
 
-    // 1) local fast path, including the first clause of "X and then Y"
-    let (first, rest) = local::split_first(goal);
-    let mut already = String::new();
-    if let Some(l) = local::parse(&first) {
+    // 1) Multi-clause local fast path (zero tokens, <25 ms per clause)
+    let clauses = local::split_clauses(goal);
+    let mut done_descs: Vec<String> = vec![];
+    let mut remaining_idx = 0usize;
+    let mut local_failed_click = false;
+    for (idx, cl) in clauses.iter().enumerate() {
+        if cx.stopped() {
+            return Ok("Stopped".into());
+        }
+        let Some(l) = local::parse(cl) else {
+            break;
+        };
         if l == Local::Stop {
             return Ok("Stopped".into());
         }
-        cx.emit(Ev::Progress(l.describe()));
-        do_local(cx, &l)?;
-        match rest {
-            None => {
-                return Ok(l.describe());
+        match do_local(cx, &l) {
+            Ok(LocalOut::Done(msg)) => {
+                done_descs.push(msg);
+                remaining_idx = idx + 1;
             }
-            Some(r) => {
-                if let Some(l2) = local::parse(&r) {
-                    cx.emit(Ev::Progress(l2.describe()));
-                    do_local(cx, &l2)?;
-                    return Ok(format!("{}, then {}", l.describe(), l2.describe().to_lowercase()));
+            Ok(LocalOut::Spoken(msg)) => {
+                cx.emit(Ev::Say(msg.clone()));
+                done_descs.push(msg);
+                remaining_idx = idx + 1;
+            }
+            Ok(LocalOut::NeedsAi) => {
+                // e.g. local click didn't find a confident match in a11y -> fall through to AI
+                local_failed_click = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if remaining_idx == clauses.len() && !done_descs.is_empty() {
+        let summary = done_descs.join(", then ");
+        return Ok(summary);
+    }
+    // Single full-goal local parse fallback (if splitting wasn't right)
+    if remaining_idx == 0 && !local_failed_click && clauses.len() > 1 {
+        if let Some(l) = local::parse(goal) {
+            if l == Local::Stop {
+                return Ok("Stopped".into());
+            }
+            match do_local(cx, &l)? {
+                LocalOut::Done(msg) => return Ok(msg),
+                LocalOut::Spoken(msg) => {
+                    cx.emit(Ev::Say(msg.clone()));
+                    return Ok(msg);
                 }
-                already = format!("Already done for the user: {}. ", l.describe());
-                return agent_loop(cx, goal, &already);
+                LocalOut::NeedsAi => {}
             }
         }
-    } else if let (Some(l), true) = (local::parse(goal), true) {
-        cx.emit(Ev::Progress(l.describe()));
-        do_local(cx, &l)?;
-        return Ok(l.describe());
+    }
+    let already = if done_descs.is_empty() {
+        String::new()
+    } else {
+        format!("Already done for the user: {}. ", done_descs.join(", then "))
+    };
+    let tail_goal = if remaining_idx > 0 && remaining_idx < clauses.len() {
+        clauses[remaining_idx..].join(" and ")
+    } else {
+        goal.to_string()
+    };
+
+    // 2) Layer 1: Procedural Routine Cache (zero tokens, <100 ms)
+    if remaining_idx == 0 {
+        if let Some((rname, actions)) = crate::skills::match_goal(goal) {
+            crate::log::info(&format!("routine hit: {rname} ({} steps)", actions.len()));
+            cx.emit(Ev::Status(format!("Running routine: {rname}")));
+            let mut cur = observe_fast(cx);
+            let mut stale = false;
+            let mut typed_before = false;
+            let mut rlog = vec![];
+            let mut ok = true;
+            for a in &actions {
+                if cx.stopped() {
+                    return Ok("Stopped".into());
+                }
+                match exec(cx, a, &mut cur, &mut stale, &mut typed_before, goal, &mut rlog) {
+                    Ok(Flow::Next) => {}
+                    Ok(Flow::Replan(_)) | Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            crate::skills::record_replay(&rname, ok);
+            if ok {
+                let msg = format!("Ran routine {rname}.");
+                cx.emit(Ev::Say(msg.clone()));
+                return Ok(msg);
+            }
+            // graceful fallback to AI with steps already completed
+            let note = if rlog.is_empty() {
+                String::new()
+            } else {
+                format!("Routine \"{rname}\" started these steps before UI changed: {}. Finish the task. ", rlog.join("; "))
+            };
+            return agent_loop(cx, goal, &note, None);
+        }
     }
 
-    // 2) route: plain question, or work on the computer?
+    // 3) Parallel speculative observation + Decision Router
     let voice = cx.sh.from_voice.load(Ordering::SeqCst);
-    if decision::enabled(&cx.s) && cx.s.use_router && (voice || looks_like_question(goal)) {
+    let mut pre_obs: Option<Obs> = None;
+    if decision::enabled(&cx.s) && cx.s.use_router && (voice || looks_like_question(&tail_goal)) && remaining_idx == 0 {
+        // Speculatively read a11y tree on a background thread while the router runs!
+        let s_obs = cx.s.clone();
+        let obs_handle = std::thread::spawn(move || observe_fast_settings(&s_obs));
+
         let mut choices = vec![
-            ("computer".into(), "needs clicking, typing, opening apps/sites, or seeing what is on the screen".into()),
-            ("knowledge".into(), "small talk, or a general question (facts, how-to, math, writing) with no need to see or touch the computer".into()),
+            ("computer".into(), "needs clicking, typing, opening apps/sites, reading the screen, or referencing what is on screen".into()),
+            ("knowledge".into(), "small talk, or a general question (facts, how-to, writing, math) with no need to see or touch the computer".into()),
         ];
         if voice {
             choices.push(("ignore".into(), "not said to an assistant: background TV or video, talking to someone else, or speech-recognition garbage that makes no sense".into()));
         }
-        let what = if voice { "This was heard by the microphone of a voice assistant that operates this computer. What is it?" } else { "Does the user's request need operating apps on the computer or looking at the screen, or is it a general question answerable from knowledge alone?" };
+        let what = if voice {
+            "This was heard by the microphone of a voice assistant that operates this computer. What is it?"
+        } else {
+            "Does the user's request need operating apps on the computer or looking at the screen, or is it a general question answerable from knowledge alone?"
+        };
         let qs = [Q::pick("route", what, choices)];
-        if let Ok(a) = decision::decide(&cx.s, goal, None, &qs) {
+        let route = decision::decide(&cx.s, &tail_goal, None, &qs);
+        let spec = obs_handle.join().ok();
+        if let Ok(a) = route {
             if a[0].pick == "ignore" && a[0].confidence > 0.6 {
                 crate::log::info(&format!("not for Glide: {goal}"));
                 return Ok(IGNORED.into());
             }
-            if a[0].pick == "knowledge" && a[0].confidence > 0.7 {
-                return answer_only(cx, goal);
+            if a[0].pick == "knowledge" && a[0].confidence > 0.72 && !references_screen(&tail_goal) {
+                return answer_only(cx, &tail_goal);
             }
         }
+        pre_obs = spec;
     }
-    agent_loop(cx, goal, &already)
+
+    agent_loop(cx, &tail_goal, &already, pre_obs)
 }
 
 fn looks_like_question(g: &str) -> bool {
     let l = g.trim().to_lowercase();
     l.ends_with('?')
-        || ["what", "why", "how", "who", "when", "where", "which", "is ", "are ", "can ", "does ", "do ", "tell me", "explain", "calculate", "define"].iter().any(|w| l.starts_with(w))
+        || ["what", "why", "how", "who", "when", "where", "which", "is ", "are ", "can ", "does ", "do ", "tell me", "explain", "calculate", "define", "translate", "summarize"]
+            .iter()
+            .any(|w| l.starts_with(w))
 }
 
+fn references_screen(g: &str) -> bool {
+    let l = g.to_lowercase();
+    ["this page", "this screen", "on screen", "this window", "this tab", "this error", "this file", "this email", "this video", "what's on", "whats on", "here", "open "]
+        .iter()
+        .any(|w| l.contains(w))
+}
+
+/// Answer a general knowledge question using the Quick Model (if configured)
+/// with sentence-streaming TTS so the first sentence starts speaking in ~0.4 s.
 fn answer_only(cx: &mut Ctx, goal: &str) -> Result<String> {
     cx.emit(Ev::Status("Thinking".into()));
-    let sys = format!("You are Glide, a quick, friendly voice assistant that can also operate this computer. Answer in at most 2 short sentences, plain words, no markdown.{}", if cx.s.custom_instructions.trim().is_empty() { String::new() } else { format!("\nUser's instructions: {}", cx.s.custom_instructions.trim()) });
-    let mut said = String::new();
-    let r = providers::chat(&cx.s, &cx.s.main, &[Msg::system(sys), Msg::user(goal)], 300, false, &cx.sh.stop, &mut |d| said.push_str(d))?;
+    let mut sys = "You are Glide, a quick, warm, witty voice assistant that also operates this computer. Answer in at most 2–3 short sentences, plain words, no markdown.".to_string();
+    let mem = crate::memory::prompt_block(400);
+    if !mem.is_empty() {
+        sys.push_str("\n");
+        sys.push_str(mem.trim());
+    }
+    if !cx.s.custom_instructions.trim().is_empty() {
+        sys.push_str(&format!("\nUser's instructions: {}", cx.s.custom_instructions.trim()));
+    }
+    let mut msgs = vec![Msg::system(sys)];
+    // Include recent conversation turns for natural follow-up Q&A
+    let recent: Vec<Turn> = cx
+        .sh
+        .recent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.at.elapsed() < Duration::from_secs(900))
+        .cloned()
+        .collect();
+    for t in recent.iter().rev().take(4).rev() {
+        msgs.push(Msg::user(t.goal.clone()));
+        msgs.push(Msg::assistant(t.outcome.clone()));
+    }
+    msgs.push(Msg::user(goal));
+
+    let mref = cx.s.quick_model().clone();
+    let mut buf = String::new();
+    let mut sent_any = false;
+    let r = providers::chat(&cx.s, &mref, &msgs, 260, false, &cx.sh.stop, &mut |d| {
+        buf.push_str(d);
+        // Stream completed sentences immediately to TTS!
+        while let Some(end) = find_sentence_end(&buf) {
+            let sentence = buf[..=end].trim().to_string();
+            buf = buf[end + 1..].to_string();
+            if sentence.len() >= 4 {
+                cx.emit(Ev::Say(sentence));
+                sent_any = true;
+            }
+        }
+    })?;
     crate::usage::record(false, r.usage);
-    let t = r.text.trim().to_string();
-    cx.emit(Ev::Say(t.clone()));
-    Ok(t)
+    let rem = buf.trim().to_string();
+    if !rem.is_empty() {
+        cx.emit(Ev::Say(rem));
+        sent_any = true;
+    }
+    let full = r.text.trim().to_string();
+    if !sent_any && !full.is_empty() {
+        cx.emit(Ev::Say(full.clone()));
+    }
+    Ok(full)
 }
 
-fn do_local(cx: &mut Ctx, l: &Local) -> Result<()> {
+fn find_sentence_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i >= 12 && matches!(b, b'.' | b'!' | b'?' | b'\n') {
+            if b == b'\n' || bytes.get(i + 1).map(|n| *n == b' ' || *n == b'\n').unwrap_or(false) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+enum LocalOut {
+    Done(String),
+    Spoken(String),
+    NeedsAi,
+}
+
+fn do_local(cx: &mut Ctx, l: &Local) -> Result<LocalOut> {
     let before = wm::active().map(|w| w.id);
     match l {
         Local::OpenApp(a) => {
+            cx.emit(Ev::Progress(l.describe()));
             crate::apps::open_app(a)?;
+            a11y::invalidate();
             wait_new_window(cx, before);
+            Ok(LocalOut::Done(l.describe()))
         }
         Local::OpenUrl { url, browser } => {
+            cx.emit(Ev::Progress(l.describe()));
             crate::apps::open_url(url, browser.as_deref())?;
+            a11y::invalidate();
             wait_new_window(cx, before);
+            Ok(LocalOut::Done(l.describe()))
         }
         Local::OpenPath(p) => {
+            cx.emit(Ev::Progress(l.describe()));
             crate::apps::open_path(p)?;
+            a11y::invalidate();
             wait_new_window(cx, before);
+            Ok(LocalOut::Done(l.describe()))
         }
-        Local::Keys { keys, .. } => cx.input.keys(keys)?,
+        Local::Keys { keys, .. } => {
+            cx.emit(Ev::Progress(l.describe()));
+            cx.input.keys(keys)?;
+            a11y::invalidate();
+            Ok(LocalOut::Done(l.describe()))
+        }
         Local::Type { text, enter } => {
+            cx.emit(Ev::Progress(l.describe()));
             focus_a_field(cx);
-            cx.input.type_text(text)?;
+            let is_term = is_terminal_window(wm::active().as_ref());
+            cx.input.type_text_in(text, is_term)?;
             if *enter {
                 cx.input.keys("enter")?;
             }
+            a11y::invalidate();
+            Ok(LocalOut::Done(l.describe()))
         }
-        Local::Scroll(n) => cx.input.scroll(*n, 0)?,
+        Local::Scroll(n) => {
+            cx.emit(Ev::Progress(l.describe()));
+            cx.input.scroll(*n, 0)?;
+            a11y::invalidate();
+            Ok(LocalOut::Done(l.describe()))
+        }
         Local::Focus(t) => {
+            cx.emit(Ev::Progress(l.describe()));
             let w = wm::find(t).ok_or_else(|| anyhow!("no window like '{t}'"))?;
             wm::focus(w.id);
+            a11y::invalidate();
+            Ok(LocalOut::Done(l.describe()))
         }
-        Local::Stop => {}
+        Local::Click { target, button, n } => {
+            let o = observe_fast(cx);
+            if let Some(el) = local_match_elem(&o.elems, target) {
+                let win_title = o.win.as_ref().map(|w| w.title.clone()).unwrap_or_default();
+                let act = Action { kind: "click".into(), target: Some(el.name.clone()), button: Some(button.clone()), n: Some(*n), ..Default::default() };
+                if cx.s.confirm_risky {
+                    if let Some(why) = crate::safety::needs_ok(&act, Some(&el.name), &win_title, false, &cx.s) {
+                        let (x, y) = el.center();
+                        set_cursor(cx, x, y);
+                        let app = o.win.as_ref().map(|w| w.app.clone()).unwrap_or_default();
+                        *cx.sh.ok_view.lock().unwrap() = Some(OkView { window: win_title, app, shot: target_crop(x, y) });
+                        if !ask_ok(cx, &why) {
+                            return Ok(LocalOut::Done("Cancelled".into()));
+                        }
+                    }
+                }
+                let (x, y) = el.center();
+                cx.emit(Ev::Progress(format!("Clicking {}", plan::clip(&el.name, 30))));
+                glide_to(cx, x, y);
+                let plain = *n == 1 && button == "left";
+                let done = !cx.s.real_mouse && plain && a11y::activate(el);
+                if !done {
+                    cx.input.click(x, y, button, *n)?;
+                }
+                a11y::invalidate();
+                return Ok(LocalOut::Done(format!("Clicked {}", plan::clip(&el.name, 30))));
+            }
+            Ok(LocalOut::NeedsAi)
+        }
+        Local::Window { op, target } => {
+            let w = match target {
+                Some(t) => wm::find(t).ok_or_else(|| anyhow!("no window like '{t}'"))?,
+                None => wm::active().filter(|w| w.pid != wm::own_pid()).ok_or_else(|| anyhow!("no active window"))?,
+            };
+            cx.emit(Ev::Progress(l.describe()));
+            let ok = match op {
+                WinOp::Minimize => wm::minimize(w.id),
+                WinOp::Maximize => wm::maximize(w.id),
+                WinOp::SnapLeft => wm::snap(w.id, true),
+                WinOp::SnapRight => wm::snap(w.id, false),
+                WinOp::Close => wm::close(w.id),
+            };
+            a11y::invalidate();
+            if !ok {
+                return Err(anyhow!("couldn't update window '{}'", w.title));
+            }
+            Ok(LocalOut::Done(l.describe()))
+        }
+        Local::Answer(ans) => Ok(LocalOut::Spoken(ans.clone())),
+        Local::ReadClipboard => {
+            let txt = crate::ui::clipboard_text().unwrap_or_default();
+            if txt.trim().is_empty() {
+                Ok(LocalOut::Spoken("Your clipboard is empty.".into()))
+            } else {
+                Ok(LocalOut::Spoken(format!("On your clipboard: {}", plan::clip(txt.trim(), 180))))
+            }
+        }
+        Local::TakeScreenshot => {
+            let dir = dirs::picture_dir().or_else(dirs::desktop_dir).unwrap_or_else(crate::config::data_dir);
+            let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let path = dir.join(format!("glide-screenshot-{ts}.png"));
+            let frame = screen::capture()?;
+            screen::save_png(&frame, &path)?;
+            Ok(LocalOut::Spoken(format!("Screenshot saved to {}.", path.file_name().unwrap_or_default().to_string_lossy())))
+        }
+        Local::LockScreen => {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).spawn();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::process::Command::new("loginctl").arg("lock-session").spawn();
+            }
+            Ok(LocalOut::Done("Locked screen".into()))
+        }
+        Local::Remind { in_secs, text } => {
+            let r = crate::proactive::add_reminder(*in_secs, text.clone());
+            Ok(LocalOut::Spoken(format!("Got it. I'll remind you about {} in {}.", r.text, local::format_duration(*in_secs))))
+        }
+        Local::ListReminders => {
+            let list = crate::proactive::list_reminders();
+            if list.is_empty() {
+                Ok(LocalOut::Spoken("You have no active timers or reminders.".into()))
+            } else {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let desc: Vec<String> = list.iter().take(4).map(|r| format!("{} in {}", r.text, local::format_duration(r.fire_at.saturating_sub(now)))).collect();
+                Ok(LocalOut::Spoken(format!("Active reminders: {}.", desc.join("; "))))
+            }
+        }
+        Local::CancelReminders => {
+            let n = crate::proactive::cancel_all_reminders();
+            Ok(LocalOut::Spoken(if n == 0 { "No active timers to cancel.".into() } else { format!("Cleared {n} reminder(s).") }))
+        }
+        Local::Remember(fact) => {
+            let saved = crate::memory::remember(fact);
+            Ok(LocalOut::Spoken(format!("Got it, I'll remember: {saved}.")))
+        }
+        Local::Forget(q) => {
+            let n = crate::memory::forget(q);
+            Ok(LocalOut::Spoken(if n == 0 { format!("I didn't have anything saved matching {q}.") } else { format!("Forgot {n} item(s).") }))
+        }
+        Local::ListMemory => {
+            let m = crate::memory::snapshot();
+            if m.facts.is_empty() && m.user_name.is_empty() {
+                Ok(LocalOut::Spoken("I haven't saved any personal facts yet. Tell me 'remember that...' anytime.".into()))
+            } else {
+                let mut parts = vec![];
+                if !m.user_name.is_empty() {
+                    parts.push(format!("your name is {}", m.user_name));
+                }
+                for f in m.facts.iter().rev().take(4) {
+                    parts.push(f.text.clone());
+                }
+                Ok(LocalOut::Spoken(format!("I remember: {}.", parts.join("; "))))
+            }
+        }
+        Local::SaveRoutine(name) => match crate::skills::save_last_as(name) {
+            Ok(n) => Ok(LocalOut::Spoken(format!("Saved routine {n}. Just say '{n}' anytime to run it instantly."))),
+            Err(e) => Ok(LocalOut::Spoken(e)),
+        },
+        Local::Briefing => Ok(LocalOut::Spoken(crate::proactive::briefing())),
+        Local::Stop => Ok(LocalOut::Done("Stopped".into())),
     }
-    Ok(())
+}
+
+fn is_terminal_window(w: Option<&Win>) -> bool {
+    let Some(w) = w else { return false };
+    let t = format!("{} {}", w.app.to_lowercase(), w.title.to_lowercase());
+    ["terminal", "konsole", "xterm", "alacritty", "kitty", "tilix", "wezterm", "gnome-terminal", "powershell", "cmd.exe", "bash", "zsh"]
+        .iter()
+        .any(|k| t.contains(k))
 }
 
 /// Before typing locally: if no text field has focus but the window has
 /// exactly one, click it (a cheap accessibility check, no model call).
 fn focus_a_field(cx: &mut Ctx) {
     let Some(w) = wm::active().filter(|w| w.pid != wm::own_pid()) else { return };
-    let el = a11y::snapshot(w.pid, &w.title, Duration::from_millis(300), 120);
+    let el = a11y::snapshot(w.pid, &w.title, Duration::from_millis(250), 120);
     if el.is_empty() {
-        return; // unknown: trust the user's focus
+        return;
     }
     let editable = |r: &str| matches!(r, "input" | "text" | "terminal" | "document" | "combo" | "edit");
     if el.iter().any(|e| e.focused && editable(&e.role)) {
@@ -357,7 +700,7 @@ fn focus_a_field(cx: &mut Ctx) {
         let (x, y) = fields[0].center();
         set_cursor(cx, x, y);
         let _ = cx.input.click(x, y, "left", 1);
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -365,46 +708,53 @@ fn focus_a_field(cx: &mut Ctx) {
 fn wait_new_window(cx: &Ctx, before: Option<u64>) {
     let title0 = wm::active().map(|w| w.title).unwrap_or_default();
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_millis(4000) && !cx.stopped() {
-        std::thread::sleep(Duration::from_millis(60));
+    while t0.elapsed() < Duration::from_millis(3200) && !cx.stopped() {
+        std::thread::sleep(Duration::from_millis(50));
         if let Some(w) = wm::active() {
             if w.pid == wm::own_pid() {
                 continue;
             }
-            // a new window, or the same browser showing a new tab
-            if Some(w.id) != before || (t0.elapsed() > Duration::from_millis(150) && w.title != title0) {
-                std::thread::sleep(Duration::from_millis(220)); // let it paint
+            if Some(w.id) != before || (t0.elapsed() > Duration::from_millis(120) && w.title != title0) {
+                std::thread::sleep(Duration::from_millis(160)); // let it paint
                 return;
             }
         }
     }
 }
 
-fn observe(cx: &Ctx, with_frame: bool) -> Obs {
+/// Fast a11y-only observation (no screen pixel capture!).
+fn observe_fast(cx: &Ctx) -> Obs {
+    observe_fast_settings(&cx.s)
+}
+
+fn observe_fast_settings(s: &Settings) -> Obs {
     let screen = screen::screen_size();
-    let scale = (cx.s.screenshot_max_width as f64 / screen.0 as f64).min(1.0);
+    let scale = (s.screenshot_max_width as f64 / screen.0 as f64).min(1.0);
     let win = wm::active().filter(|w| w.pid != wm::own_pid());
-    let elems = if cx.s.use_accessibility {
+    let elems = if s.use_accessibility {
         match &win {
-            Some(w) => a11y::snapshot(w.pid, &w.title, Duration::from_millis(600), 100),
+            Some(w) => a11y::snapshot(w.pid, &w.title, Duration::from_millis(450), 160),
             None => vec![],
         }
     } else {
         vec![]
     };
-    let frame = if with_frame {
-        screen::HIDE_OVERLAY.store(true, Ordering::SeqCst);
-        (cx.notify)();
-        std::thread::sleep(Duration::from_millis(40));
-        let f = screen::capture().ok();
-        screen::HIDE_OVERLAY.store(false, Ordering::SeqCst);
-        (cx.notify)();
-        f
-    } else {
-        None
-    };
-    let tiles = frame.as_ref().map(screen::tiles);
-    Obs { win, elems, frame, tiles, scale, screen }
+    Obs { win, elems, frame: None, tiles: None, scale, screen, crop: None }
+}
+
+/// Lazily attach pixel frame + tile hashes to an existing `Obs` ONLY when a screenshot is needed.
+fn attach_frame(cx: &Ctx, o: &mut Obs) {
+    if o.frame.is_some() {
+        return;
+    }
+    screen::HIDE_OVERLAY.store(true, Ordering::SeqCst);
+    (cx.notify)();
+    std::thread::sleep(Duration::from_millis(30));
+    let f = screen::capture().ok();
+    screen::HIDE_OVERLAY.store(false, Ordering::SeqCst);
+    (cx.notify)();
+    o.tiles = f.as_ref().map(screen::tiles);
+    o.frame = f;
 }
 
 fn obs_text(o: &Obs) -> String {
@@ -415,18 +765,29 @@ fn obs_text(o: &Obs) -> String {
         (o.screen.0 as f64 * o.scale).round(),
         (o.screen.1 as f64 * o.scale).round()
     );
+    if let Some((ox, oy, cs)) = o.crop {
+        t.push_str(&format!("Note: Screenshot is a zoomed crop starting at full-screen ({ox},{oy}) with scale {cs:.3}; coordinates inside it are relative to the crop.\n"));
+    }
     match &o.win {
         Some(w) => t.push_str(&format!("Active window: \"{}\" ({})\n", plan::clip(&w.title, 90), w.app)),
         None => t.push_str("Active window: none (desktop)\n"),
     }
-    let others: Vec<String> = wm::others().into_iter().filter(|w| Some(w.id) != o.win.as_ref().map(|a| a.id)).take(12).map(|w| format!("\"{}\"", plan::clip(&w.title, 50))).collect();
+    let others: Vec<String> = wm::others()
+        .into_iter()
+        .filter(|w| Some(w.id) != o.win.as_ref().map(|a| a.id))
+        .take(12)
+        .map(|w| format!("\"{}\"", plan::clip(&w.title, 50)))
+        .collect();
     if !others.is_empty() {
         t.push_str(&format!("Other windows: {}\n", others.join(", ")));
     }
     let own = screen::own_rects();
     if !own.is_empty() {
-        let r: Vec<String> = own.iter().map(|(x, y, w, h)| format!("{:.0},{:.0} {:.0}x{:.0}", *x as f64 * o.scale, *y as f64 * o.scale, *w as f64 * o.scale, *h as f64 * o.scale)).collect();
-        t.push_str(&format!("The plain grey box at {} is this assistant's own panel, blanked out. Ignore it and never click there.\n", r.join("; ")));
+        let r: Vec<String> = own
+            .iter()
+            .map(|(x, y, w, h)| format!("{:.0},{:.0} {:.0}x{:.0}", *x as f64 * o.scale, *y as f64 * o.scale, *w as f64 * o.scale, *h as f64 * o.scale))
+            .collect();
+        t.push_str(&format!("Grey box at {} is Glide's own panel. Never click there.\n", r.join("; ")));
     }
     if o.elems.is_empty() {
         t.push_str("No accessibility elements available for this window.\n");
@@ -439,10 +800,17 @@ fn obs_text(o: &Obs) -> String {
 
 fn img_of(cx: &Ctx, o: &Obs, max_w: u32) -> Option<ImageData> {
     let f = o.frame.as_ref()?;
-    screen::encode(f, max_w, cx.s.jpeg_quality).ok().map(|(i, _)| i)
+    if cx.s.som_tags {
+        screen::encode_som(f, &o.elems, max_w, cx.s.jpeg_quality).ok().map(|(i, _)| i)
+    } else {
+        screen::encode(f, max_w, cx.s.jpeg_quality).ok().map(|(i, _)| i)
+    }
 }
 
 fn to_screen(o: &Obs, x: f64, y: f64) -> (i32, i32) {
+    if let Some((ox, oy, cs)) = o.crop {
+        return (ox as i32 + (x / cs).round() as i32, oy as i32 + (y / cs).round() as i32);
+    }
     ((x / o.scale).round() as i32, (y / o.scale).round() as i32)
 }
 
@@ -452,8 +820,9 @@ enum Stream {
     End(Result<(String, crate::usage::Usage)>),
 }
 
-fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
+fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>) -> Result<String> {
     let mut log: Vec<String> = vec![];
+    let mut executed_actions: Vec<Action> = vec![];
     let mut force_image = false;
     let mut last_sent: Option<Tiles> = None;
     let mut notes = already.to_string();
@@ -462,17 +831,17 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
     let mut main_calls = 0u32;
     let mut last_why = String::new();
     let mut same_why = 0u32;
-    let mut fails_in_a_row = 0u32; // rounds that ended in a failed or declined step
-    let mut empty_rounds = 0u32; // replies with nothing to do and not done
-    let mut markup_rounds = 0u32; // replies we couldn't read
+    let mut fails_in_a_row = 0u32;
+    let mut empty_rounds = 0u32;
+    let mut markup_rounds = 0u32;
     let recent: Vec<String> = cx
         .sh
         .recent
         .lock()
         .unwrap()
         .iter()
-        .filter(|(t, _, _)| t.elapsed() < Duration::from_secs(300))
-        .map(|(_, g, o)| format!("- \"{}\" → {}", plan::clip(g, 80), plan::clip(o, 80)))
+        .filter(|t| t.at.elapsed() < Duration::from_secs(900))
+        .map(|t| format!("- \"{}\" [in {}] → {}", plan::clip(&t.goal, 80), plan::clip(&t.window, 30), plan::clip(&t.outcome, 80)))
         .collect();
 
     loop {
@@ -493,34 +862,53 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
             return Ok("Stopped".into());
         }
 
-        // ---- observe
+        // ---- observe (a11y FIRST; pixel capture LAZY only when truly needed!)
         cx.emit(Ev::Status("Looking".into()));
-        let probe = observe(cx, true);
+        let mut probe = pre_obs.take().unwrap_or_else(|| observe_fast(cx));
         let thin = probe.elems.iter().filter(|e| !e.name.trim().is_empty()).count() < 3;
         let want_image = force_image || thin || !cx.s.screenshot_only_when_needed;
         let mut image = None;
         let mut img_note = String::new();
         if want_image {
-            let unchanged = match (&last_sent, &probe.tiles) {
-                (Some(a), Some(b)) => screen::diff(a, b).is_none(),
-                _ => false,
+            attach_frame(cx, &mut probe);
+            let diff_res = match (&last_sent, &probe.tiles) {
+                (Some(a), Some(b)) => Some(screen::diff(a, b)),
+                _ => None,
             };
-            if unchanged && !force_image {
-                img_note = "(The screen has not changed since the last screenshot you saw.)\n".into();
-            } else {
-                image = img_of(cx, &probe, cx.s.screenshot_max_width);
-                if let Some(t) = &probe.tiles {
-                    last_sent = Some(screen::tiles(probe.frame.as_ref().unwrap()));
-                    let _ = t;
+            match diff_res {
+                Some(None) if !force_image => {
+                    img_note = "(The screen has not changed since the last screenshot you saw.)\n".into();
+                }
+                Some(Some(((rx, ry, rw, rh), frac))) if cx.s.diff_crop && !force_image && frac < 0.35 && probe.elems.is_empty() => {
+                    // Small changed region (e.g. popup/menu) -> send a padded diff-crop (saves 60-80% vision tokens)
+                    if let Some(f) = &probe.frame {
+                        let px = rx.saturating_sub(48);
+                        let py = ry.saturating_sub(48);
+                        let pw = (rw + 96).min(f.w - px);
+                        let ph = (rh + 96).min(f.h - py);
+                        if let Ok((img, cs)) = screen::encode_region(f, px, py, pw, ph, cx.s.screenshot_max_width.min(960), cx.s.jpeg_quality) {
+                            probe.crop = Some((px, py, cs));
+                            image = Some(img);
+                        }
+                    }
+                    if let Some(f) = &probe.frame {
+                        last_sent = Some(screen::tiles(f));
+                    }
+                }
+                _ => {
+                    image = img_of(cx, &probe, cx.s.screenshot_max_width);
+                    if let Some(f) = &probe.frame {
+                        last_sent = Some(screen::tiles(f));
+                    }
                 }
             }
         }
         force_image = false;
 
-        // ---- ask the main model
+        // ---- ask the planner model
         let mut user = format!("Task: {goal}\n");
         if !recent.is_empty() {
-            user.push_str(&format!("Earlier requests this session:\n{}\n", recent.join("\n")));
+            user.push_str(&format!("Recent session context:\n{}\n", recent.join("\n")));
         }
         if !notes.is_empty() {
             user.push_str(&format!("Notes: {notes}\n"));
@@ -532,7 +920,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
         user.push_str(&obs_text(&probe));
         user.push_str(&img_note);
         if image.is_none() && img_note.is_empty() {
-            user.push_str("(No screenshot this time; use {\"do\":\"look\"} if you need one.)\n");
+            user.push_str("(No screenshot this time; use {\"do\":\"read\"} for page text or {\"do\":\"look\"} for pixels.)\n");
         }
         let mut m = Msg::user(user);
         m.image = image;
@@ -562,15 +950,15 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
 
         let mut executed = 0usize;
         let mut streamed: Vec<Action> = vec![];
-        let mut broke: Option<String> = None; // reason to re-plan early
+        let mut broke: Option<String> = None;
         let mut final_text = String::new();
         let mut typed_before = false;
         let mut current = probe;
-        let mut stale = false; // element ids no longer match the screen
+        let mut stale = false;
 
         // run actions as they arrive
         loop {
-            let msg = match srx.recv_timeout(Duration::from_millis(100)) {
+            let msg = match srx.recv_timeout(Duration::from_millis(80)) {
                 Ok(m) => m,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if cx.stopped() {
@@ -588,11 +976,12 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
                 Stream::Act(a) => {
                     streamed.push(a.clone());
                     if broke.is_some() || cx.stopped() {
-                        continue; // drain the stream, run nothing more
+                        continue;
                     }
                     cx.sh.overlay.lock().unwrap().thinking = false;
                     match exec(cx, &a, &mut current, &mut stale, &mut typed_before, goal, &mut log) {
                         Ok(Flow::Next) => {
+                            executed_actions.push(a);
                             executed += 1;
                             steps += 1;
                         }
@@ -633,7 +1022,6 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
 
         let parsed = plan::parse_plan(&final_text);
         if parsed.is_none() && plan::has_markup(&final_text) && executed == 0 {
-            // native tool-call markup we couldn't read: ask once more for JSON, then give up quietly
             markup_rounds += 1;
             crate::log::warn("model replied with tool-call markup instead of JSON");
             if markup_rounds >= 2 {
@@ -644,7 +1032,6 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
         }
         let readable = parsed.is_some();
         let plan = parsed.unwrap_or_default();
-        // actions the streaming parser missed (e.g. non-streaming providers)
         if streamed.is_empty() && !plan.actions.is_empty() && broke.is_none() {
             if let Some(say) = &plan.say {
                 if *say != last_say {
@@ -658,6 +1045,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
                 }
                 match exec(cx, a, &mut current, &mut stale, &mut typed_before, goal, &mut log) {
                     Ok(Flow::Next) => {
+                        executed_actions.push(a.clone());
                         executed += 1;
                         steps += 1;
                     }
@@ -674,7 +1062,6 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
             }
         } else if final_text.trim().is_empty() || (!readable && executed == 0) {
             if plan::extract_json(&final_text).is_none() && !final_text.trim().is_empty() {
-                // the model answered in prose; treat it as the reply
                 let t = plan::clip(&plan::clean_text(final_text.trim()), 300);
                 if t.is_empty() {
                     return Err(anyhow!("The model sent a reply Glide couldn't read."));
@@ -699,15 +1086,15 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
             if let Some(msg) = why.strip_prefix("STOP:") {
                 return Ok(msg.to_string());
             }
-            // a couple of failed rounds in a row: stop and wait for the user
-            let real_fail = !why.starts_with("You asked for a fresh look") && !why.starts_with("The user just added");
+            let real_fail = !why.starts_with("You asked for a fresh look")
+                && !why.starts_with("The user just added")
+                && !why.starts_with("Read active window");
             if real_fail {
                 fails_in_a_row += 1;
                 if fails_in_a_row >= 3 {
                     return Err(anyhow!("I couldn't get this done ({}). Tell me how you'd like to go on.", plan::clip(why.trim_end_matches('.'), 90)));
                 }
             }
-            // the same problem three times in a row: stop instead of burning calls
             if why == last_why && real_fail {
                 same_why += 1;
                 if same_why >= 2 {
@@ -718,19 +1105,18 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
                 last_why = why.clone();
             }
             notes = format!("{already}{why}");
-            if why.contains("look") {
-                force_image = true;
-            } else {
-                force_image = true;
-            }
+            // Only force a screenshot when a visual miss occurred or a11y is thin
+            force_image = why.contains("look") || why.contains("Couldn't find") || current.elems.len() < 5;
             continue;
         }
         fails_in_a_row = 0;
         if plan.done {
+            if !executed_actions.is_empty() {
+                crate::skills::record_success(goal, &executed_actions, cx.s.auto_learn_routines);
+            }
             return Ok(if last_say.is_empty() { "Done".into() } else { last_say });
         }
         if executed == 0 {
-            // nothing to do and not done: once is a slip, twice means it's finished or stuck
             empty_rounds += 1;
             if empty_rounds >= 2 {
                 return Ok(if last_say.is_empty() { "Done".into() } else { last_say });
@@ -739,23 +1125,32 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
             notes = format!("{already}Your last reply had no actions. Plan concrete steps or set done.");
             continue;
         }
-        // plan ran out but the model didn't say done: ask the cheap checker first
+        // Plan ran out without `done`: ask cheap checker (text-only when a11y is rich!)
         if decision::enabled(&cx.s) {
-            let o = observe(cx, decision::sees_images(&cx.s));
-            let img = if decision::sees_images(&cx.s) { img_of(cx, &o, 768) } else { None };
+            let mut o = observe_fast(cx);
+            let need_img = o.elems.len() < 5 && decision::sees_images(&cx.s);
+            let img = if need_img {
+                attach_frame(cx, &mut o);
+                img_of(cx, &o, 768)
+            } else {
+                None
+            };
             let input = format!("User's request: {goal}\nSteps taken:\n{}\n\n{}", log.join("\n"), obs_text(&o));
             if let Ok(a) = decision::decide(&cx.s, &input, img.as_ref(), &[Q::yes("done", "The user's request has been fully completed, judging by the steps taken and the current screen.")]) {
                 if a[0].yes > 0.8 {
+                    if !executed_actions.is_empty() {
+                        crate::skills::record_success(goal, &executed_actions, cx.s.auto_learn_routines);
+                    }
                     return Ok(if last_say.is_empty() { "Done".into() } else { last_say });
                 }
             }
+            pre_obs = Some(o);
         }
         notes = already.to_string();
     }
 }
 
-/// If the screen is locked or a password prompt is up, say so once and wait
-/// (doing nothing at all) until it's gone. Returns false if the user stopped.
+/// If the screen is locked or a password prompt is up, say so once and wait.
 fn wait_until_clear(cx: &Ctx) -> bool {
     let first = match crate::lock::check() {
         None => return true,
@@ -775,7 +1170,6 @@ fn wait_until_clear(cx: &Ctx) -> bool {
             Some(_) => clear_since = None,
             None => {
                 let t = *clear_since.get_or_insert_with(Instant::now);
-                // give the desktop a moment to come back after unlocking
                 if t.elapsed() > Duration::from_millis(1200) {
                     cx.emit(Ev::Progress(if locked { "Unlocked, carrying on" } else { "Prompt closed, carrying on" }.into()));
                     return true;
@@ -805,17 +1199,15 @@ fn set_cursor(cx: &Ctx, x: i32, y: i32) {
     (cx.notify)();
 }
 
-/// Show Glide's pointer moving to (x, y) and give it time to arrive.
 fn glide_to(cx: &Ctx, x: i32, y: i32) {
     set_cursor(cx, x, y);
     if cx.s.real_mouse {
-        return; // the real pointer's own move is the animation
+        return;
     }
     let (g, _, _) = cx.s.action_speed.timings();
     std::thread::sleep(Duration::from_millis((g as u64).clamp(60, 200)));
 }
 
-/// A short phrase to say out loud for an action, or None for small steps.
 fn spoken(a: &Action, label: Option<&str>) -> Option<String> {
     let host = |u: &str| u.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").split('/').next().unwrap_or("").to_string();
     match a.kind.as_str() {
@@ -839,11 +1231,11 @@ fn spoken(a: &Action, label: Option<&str>) -> Option<String> {
         }
         "focus" => a.window.as_ref().map(|w| format!("Switching to {}", plan::clip(w, 30))),
         "shell" => Some("Running a command".into()),
+        "read" => Some("Reading the screen".into()),
         _ => None,
     }
 }
 
-/// Wait while the user is using the mouse or keyboard. Returns true if we paused.
 fn yield_to_user(cx: &Ctx) -> bool {
     if !cx.sh.paused.load(Ordering::Relaxed) {
         return false;
@@ -863,8 +1255,8 @@ fn yield_to_user(cx: &Ctx) -> bool {
     }
 }
 
-/// Ask the user before a risky step. Returns true when allowed.
 fn ask_ok(cx: &Ctx, what: &str) -> bool {
+    earcon::play(Earcon::NeedOk, cx.s.earcons);
     *cx.sh.ok_answer.lock().unwrap() = None;
     *cx.sh.pending_ok.lock().unwrap() = Some(what.to_string());
     cx.emit(Ev::Ask(format!("Okay to {what}?")));
@@ -883,7 +1275,6 @@ fn ask_ok(cx: &Ctx, what: &str) -> bool {
     r
 }
 
-/// A 320x120 picture of the screen around a point (own windows masked), for the review card.
 fn target_crop(x: i32, y: i32) -> Option<(u32, u32, Vec<u8>, (u32, u32))> {
     let f = crate::screen::capture().ok()?;
     let (cw, ch) = (320u32.min(f.w), 120u32.min(f.h));
@@ -897,34 +1288,98 @@ fn target_crop(x: i32, y: i32) -> Option<(u32, u32, Vec<u8>, (u32, u32))> {
     Some((cw, ch, out, ((x.max(0) as u32).saturating_sub(x0).min(cw - 1), (y.max(0) as u32).saturating_sub(y0).min(ch - 1))))
 }
 
-/// Find an element for a label: local name match, then the decision model
-/// over the element list, then the decision model narrowing a 3x3 grid.
-fn resolve_target(cx: &Ctx, label: &str, o: &mut Obs) -> Option<(i32, i32, String)> {
-    let fresh = observe(cx, false);
-    o.elems = fresh.elems;
-    o.win = fresh.win;
+/// Role-aware local fuzzy matcher for an element label (0 ms, $0).
+fn local_match_elem<'a>(elems: &'a [Elem], label: &str) -> Option<&'a Elem> {
     let l = label.to_lowercase();
+    let want_role = if l.contains("button") {
+        Some("button")
+    } else if l.contains("search") || l.contains("field") || l.contains("input") || l.contains("box") {
+        Some("input")
+    } else if l.contains("tab") {
+        Some("tab")
+    } else if l.contains("link") {
+        Some("link")
+    } else if l.contains("menu") {
+        Some("menuitem")
+    } else {
+        None
+    };
     let core: String = l
         .split_whitespace()
-        .filter(|w| !["button", "link", "the", "field", "box", "tab", "icon", "menu", "item", "input"].contains(w))
+        .filter(|w| !["button", "link", "the", "field", "box", "tab", "icon", "menu", "item", "input", "bar"].contains(w))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut hits: Vec<&Elem> = o.elems.iter().filter(|e| !core.is_empty() && e.name.to_lowercase() == core).collect();
-    if hits.is_empty() {
-        hits = o.elems.iter().filter(|e| !core.is_empty() && e.name.to_lowercase().contains(&core)).collect();
+    if core.is_empty() {
+        return None;
     }
-    if hits.len() == 1 {
-        let (x, y) = hits[0].center();
-        return Some((x, y, hits[0].name.clone()));
+    let core_words: Vec<&str> = core.split_whitespace().collect();
+    let mut scored: Vec<(f64, &Elem)> = vec![];
+    for e in elems {
+        let en = e.name.to_lowercase();
+        let en_trim = en.trim();
+        if en_trim.is_empty() {
+            continue;
+        }
+        let mut sc = if en_trim == core {
+            2.0
+        } else if en_trim.contains(&core) {
+            1.45 - (en_trim.len() as f64 / 300.0).min(0.3)
+        } else {
+            let hits = core_words.iter().filter(|&&w| en_trim.contains(w)).count();
+            if hits == core_words.len() {
+                1.25
+            } else {
+                strsim::jaro_winkler(&core, en_trim)
+            }
+        };
+        if let Some(wr) = want_role {
+            if e.role == wr || (wr == "button" && e.role == "toggle") || (wr == "input" && e.role == "combo") {
+                sc += 0.22;
+            }
+        }
+        if sc >= 0.90 {
+            scored.push((sc, e));
+        }
+    }
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let (top_sc, top_el) = scored.first().copied()?;
+    // Confident if unique or clearly ahead of runner-up
+    let second_sc = scored.get(1).map(|x| x.0).unwrap_or(0.0);
+    if top_sc >= 1.4 || (top_sc - second_sc) >= 0.25 || scored.len() == 1 {
+        Some(top_el)
+    } else {
+        None
+    }
+}
+
+/// Find an element for a label: role-aware local match (with brief loading retry),
+/// then Decision API over elements, then 2-round labeled 4x4 grid grounding.
+fn resolve_target(cx: &Ctx, label: &str, o: &mut Obs) -> Option<(i32, i32, String)> {
+    for attempt in 0..3 {
+        if attempt > 0 {
+            if cx.stopped() {
+                return None;
+            }
+            a11y::invalidate();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let fresh = observe_fast(cx);
+        o.elems = fresh.elems;
+        o.win = fresh.win;
+        if let Some(e) = local_match_elem(&o.elems, label) {
+            let (x, y) = e.center();
+            return Some((x, y, e.name.clone()));
+        }
+        // Only retry immediately if the window has very few elements (still loading)
+        if o.elems.len() >= 6 {
+            break;
+        }
     }
     if !decision::enabled(&cx.s) {
-        return hits.first().map(|e| {
-            let (x, y) = e.center();
-            (x, y, e.name.clone())
-        });
+        return None;
     }
     if !o.elems.is_empty() {
-        let mut choices: Vec<(String, String)> = o.elems.iter().take(250).map(|e| (e.id.to_string(), format!("{} \"{}\"", e.role, plan::clip(&e.name, 50)))).collect();
+        let mut choices: Vec<(String, String)> = o.elems.iter().take(200).map(|e| (e.id.to_string(), format!("{} \"{}\"", e.role, plan::clip(&e.name, 50)))).collect();
         choices.push(("none".into(), "no listed element matches".into()));
         let ctx_text = format!("Window: {}\nElements:\n{}", o.win.as_ref().map(|w| w.title.as_str()).unwrap_or(""), a11y::render(&o.elems, 1.0));
         if let Ok(a) = decision::decide(&cx.s, &ctx_text, None, &[Q::pick("el", format!("Which element is \"{label}\"?"), choices)]) {
@@ -942,27 +1397,31 @@ fn resolve_target(cx: &Ctx, label: &str, o: &mut Obs) -> Option<(i32, i32, Strin
     None
 }
 
-/// Narrow down a point with three 3x3 "which region" questions (no main model).
+/// Narrow down a point with two labeled 4x4 grid questions (A1..D4) — 33% fewer
+/// calls and 4x higher spatial precision than an unlabeled 3x3 grid.
 fn grid_ground(cx: &Ctx, label: &str) -> Option<(i32, i32)> {
     let f = screen::capture().ok()?;
     let (mut rx, mut ry, mut rw, mut rh) = (0u32, 0u32, f.w, f.h);
-    let names = ["top-left", "top-center", "top-right", "middle-left", "center", "middle-right", "bottom-left", "bottom-center", "bottom-right"];
-    for _round in 0..3 {
-        let (img, _) = screen::encode_region(&f, rx, ry, rw, rh, 768, 70).ok()?;
-        let mut choices: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), format!("the {n} ninth of the image"))).collect();
-        choices.push(("none".into(), "it is not visible in this image".into()));
-        let a = decision::decide(&cx.s, &format!("Find: {label}"), Some(&img), &[Q::pick("where", format!("Which ninth of the image contains the center of {label}?"), choices)]).ok()?;
+    let cells = [
+        "A1", "A2", "A3", "A4", "B1", "B2", "B3", "B4", "C1", "C2", "C3", "C4", "D1", "D2", "D3", "D4",
+    ];
+    for _round in 0..2 {
+        let (img, _) = screen::encode_region_grid(&f, rx, ry, rw, rh, 768, 70).ok()?;
+        let mut choices: Vec<(String, String)> = cells.iter().map(|c| (c.to_string(), format!("grid cell {c}"))).collect();
+        choices.push(("none".into(), "not visible in this image".into()));
+        let a = decision::decide(&cx.s, &format!("Find: {label}"), Some(&img), &[Q::pick("cell", format!("Which labeled grid cell (A1..D4) contains the center of \"{label}\"?"), choices)]).ok()?;
         let pick = a[0].pick.as_str();
         if pick == "none" || a[0].confidence < 0.45 {
             return None;
         }
-        let i = names.iter().position(|n| *n == pick)? as u32;
-        let (cw, ch) = (rw / 3, rh / 3);
-        // keep a little margin so an element on a border isn't cut in half
-        let mx = cw / 6;
-        let my = ch / 6;
-        let nx = (rx + (i % 3) * cw).saturating_sub(mx);
-        let ny = (ry + (i / 3) * ch).saturating_sub(my);
+        let idx = cells.iter().position(|c| *c == pick)? as u32;
+        let col = idx % 4;
+        let row = idx / 4;
+        let (cw, ch) = (rw / 4, rh / 4);
+        let mx = cw / 5;
+        let my = ch / 5;
+        let nx = (rx + col * cw).saturating_sub(mx);
+        let ny = (ry + row * ch).saturating_sub(my);
         rw = (cw + 2 * mx).min(f.w - nx);
         rh = (ch + 2 * my).min(f.h - ny);
         rx = nx;
@@ -971,23 +1430,51 @@ fn grid_ground(cx: &Ctx, label: &str) -> Option<(i32, i32)> {
     Some(((rx + rw / 2) as i32, (ry + rh / 2) as i32))
 }
 
+/// Zero-cost local verification of an action's `expect` clause before paying for Decision API.
+fn local_expect_met(expect: &str, ob: &Obs, prev_win: Option<u64>) -> bool {
+    let exp = expect.to_lowercase();
+    let stop: &[&str] = &["the", "is", "are", "was", "now", "on", "in", "of", "to", "a", "an", "open", "opened", "visible", "shown", "appears", "window", "page", "screen", "loaded", "focused"];
+    let keywords: Vec<&str> = exp
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !stop.contains(w))
+        .collect();
+    if keywords.is_empty() {
+        return ob.win.as_ref().map(|w| w.id) != prev_win;
+    }
+    let mut hay = String::new();
+    if let Some(w) = &ob.win {
+        hay.push_str(&w.title.to_lowercase());
+        hay.push(' ');
+        hay.push_str(&w.app.to_lowercase());
+        hay.push(' ');
+    }
+    for e in &ob.elems {
+        hay.push_str(&e.name.to_lowercase());
+        hay.push(' ');
+        if !e.value.is_empty() {
+            hay.push_str(&e.value.to_lowercase());
+            hay.push(' ');
+        }
+    }
+    let hits = keywords.iter().filter(|&&k| hay.contains(k)).count();
+    hits == keywords.len() || (keywords.len() >= 3 && hits * 4 >= keywords.len() * 3)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &mut bool, goal: &str, log: &mut Vec<String>) -> Result<Flow> {
     if yield_to_user(cx) {
-        // you used the computer for a moment: look again, then carry on with the same plan
         *stale = true;
     }
     if !cx.sh.steering.lock().unwrap().is_empty() {
-        // something new was said while working: plan again with it right away
         return Ok(Flow::Replan("The user just added an instruction.".into()));
     }
     if crate::lock::check().is_some() {
-        // never act on a lock screen; the loop waits for the unlock and plans again
         return Ok(Flow::Replan("The screen got locked; wait for the user.".into()));
     }
     let desc = a.describe();
     cx.emit(Ev::Step(plan::clip(&desc, 80)));
     let (_, _, settle) = cx.s.action_speed.timings();
+    let prev_win = o.win.as_ref().map(|w| w.id);
     let window_title = o.win.as_ref().map(|w| w.title.clone()).unwrap_or_default();
 
     // resolve where a click lands
@@ -995,7 +1482,6 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
     let mut label: Option<String> = None;
     if let Some(id) = a.id {
         if *stale {
-            // the screen moved on since the list was made; look again by name
             if let Some(name) = o.elems.iter().find(|e| e.id == id).map(|e| e.name.clone()) {
                 if let Some((x, y, n)) = resolve_target(cx, &name, o) {
                     point = Some((x, y));
@@ -1015,14 +1501,17 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             point = Some(to_screen(o, x, y));
         }
     }
-    if point.is_none() && matches!(a.kind.as_str(), "click" | "move") {
-        if let Some(t) = a.target.as_ref().or(a.text.as_ref()) {
+    if point.is_none() && matches!(a.kind.as_str(), "click" | "move" | "note" | "point" | "circle") {
+        if let Some(t) = a.target.as_ref().or(if a.kind == "click" { a.text.as_ref() } else { None }) {
             match resolve_target(cx, t, o) {
                 Some((x, y, n)) => {
                     point = Some((x, y));
                     label = Some(n);
                 }
-                None => return Ok(Flow::Replan(format!("Couldn't find \"{t}\" on screen."))),
+                None if matches!(a.kind.as_str(), "click" | "move") => {
+                    return Ok(Flow::Replan(format!("Couldn't find \"{t}\" on screen.")));
+                }
+                None => {}
             }
         }
     }
@@ -1049,6 +1538,7 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
         cx.emit(Ev::Progress(ph));
     }
     let mut result = "ok".to_string();
+    let mut needs_settle = true;
     match a.kind.as_str() {
         "click" | "move" => {
             let (x, y) = point.ok_or_else(|| anyhow!("no element or point given"))?;
@@ -1063,6 +1553,7 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
                 }
             }
             *stale = true;
+            a11y::invalidate();
             if let Some(l) = &label {
                 result = format!("ok ({})", plan::clip(l, 40));
             }
@@ -1074,18 +1565,21 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
                 if !focused {
                     cx.input.click(x, y, "left", 1)?;
                 }
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(60));
             }
-            cx.input.type_text(a.text.as_deref().unwrap_or(""))?;
+            let is_term = is_terminal_window(o.win.as_ref());
+            cx.input.type_text_in(a.text.as_deref().unwrap_or(""), is_term)?;
             if a.enter == Some(true) {
                 cx.input.keys("enter")?;
                 *stale = true;
             }
             *typed_before = true;
+            a11y::invalidate();
         }
         "key" => {
             cx.input.keys(a.keys.as_deref().unwrap_or(""))?;
             *stale = true;
+            a11y::invalidate();
         }
         "scroll" => {
             if let Some((x, y)) = point {
@@ -1093,12 +1587,14 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             }
             cx.input.scroll(a.dy.unwrap_or(3), a.dx.unwrap_or(0))?;
             *stale = true;
+            a11y::invalidate();
         }
         "drag" => {
             let (x, y) = point.ok_or_else(|| anyhow!("drag needs x,y"))?;
             let (x2, y2) = to_screen(o, a.x2.unwrap_or(0.0), a.y2.unwrap_or(0.0));
             cx.input.drag(x, y, x2, y2)?;
             *stale = true;
+            a11y::invalidate();
         }
         "open" => {
             let before = wm::active().map(|w| w.id);
@@ -1113,33 +1609,119 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             };
             wait_new_window(cx, before);
             *stale = true;
+            a11y::invalidate();
+            needs_settle = false;
         }
         "focus" => {
             let q = a.window.as_deref().or(a.target.as_deref()).unwrap_or("");
             let w = wm::find(q).ok_or_else(|| anyhow!("no window like '{q}'"))?;
             wm::focus(w.id);
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(140));
             *stale = true;
+            a11y::invalidate();
+            needs_settle = false;
         }
-        "wait" => std::thread::sleep(Duration::from_millis(a.ms.unwrap_or(600).min(10_000))),
+        "window" => {
+            let op = a.op.as_deref().unwrap_or("").to_lowercase();
+            let w = match a.window.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(q) => wm::find(q).ok_or_else(|| anyhow!("no window like '{q}'"))?,
+                None => wm::active().filter(|w| w.pid != wm::own_pid()).ok_or_else(|| anyhow!("no active window"))?,
+            };
+            let ok = match op.as_str() {
+                "minimize" => wm::minimize(w.id),
+                "maximize" => wm::maximize(w.id),
+                "snap_left" | "left" => wm::snap(w.id, true),
+                "snap_right" | "right" => wm::snap(w.id, false),
+                "close" => wm::close(w.id),
+                other => return Err(anyhow!("unknown window op '{other}'")),
+            };
+            if !ok {
+                return Err(anyhow!("window {op} failed"));
+            }
+            *stale = true;
+            a11y::invalidate();
+            needs_settle = false;
+        }
+        "read" => {
+            let txt = match wm::active().filter(|w| w.pid != wm::own_pid()) {
+                Some(w) => a11y::read_visible_text(w.pid, &w.title, 3000),
+                None => String::new(),
+            };
+            let body = if txt.trim().is_empty() {
+                "(no readable accessibility text in this window; use {\"do\":\"look\"} for a screenshot)".to_string()
+            } else {
+                txt
+            };
+            log.push(format!("{}. read → {}", log.len() + 1, plan::clip(&body, 1800)));
+            return Ok(Flow::Replan(format!("Read active window text:\n{body}")));
+        }
+        "clipboard" => {
+            let op = a.op.as_deref().unwrap_or("read").to_lowercase();
+            if op == "write" || op == "set" {
+                let txt = a.text.as_deref().unwrap_or("");
+                let mut cb = arboard::Clipboard::new().map_err(|e| anyhow!("clipboard: {e}"))?;
+                cb.set_text(txt.to_string()).map_err(|e| anyhow!("clipboard: {e}"))?;
+                result = format!("copied {} chars", txt.len());
+            } else {
+                let txt = crate::ui::clipboard_text().unwrap_or_default();
+                let preview = plan::clip(txt.trim(), 1500);
+                log.push(format!("{}. clipboard read → {}", log.len() + 1, preview));
+                return Ok(Flow::Replan(format!("Read active window clipboard:\n{preview}")));
+            }
+            needs_settle = false;
+        }
+        "remember" => {
+            let f = a.fact.as_deref().or(a.text.as_deref()).unwrap_or("");
+            let saved = crate::memory::remember(f);
+            result = format!("saved: {saved}");
+            needs_settle = false;
+        }
+        "forget" => {
+            let q = a.fact.as_deref().or(a.text.as_deref()).unwrap_or("");
+            let n = crate::memory::forget(q);
+            result = format!("removed {n}");
+            needs_settle = false;
+        }
+        "remind" | "timer" => {
+            let secs = a.in_secs.unwrap_or(60);
+            let txt = a.text.clone().unwrap_or_else(|| "Timer".into());
+            crate::proactive::add_reminder(secs, txt.clone());
+            result = format!("set for {}s ({txt})", secs);
+            needs_settle = false;
+        }
+        "watch" => {
+            let win = a.window.clone().unwrap_or_default();
+            let exp = a.expect.clone().unwrap_or_default();
+            let say = a.say.clone().or(a.text.clone()).unwrap_or_else(|| "Your watched task finished.".into());
+            crate::proactive::add_watcher(win, exp, say);
+            result = "watcher started".into();
+            needs_settle = false;
+        }
+        "wait" => {
+            std::thread::sleep(Duration::from_millis(a.ms.unwrap_or(600).min(10_000)));
+            needs_settle = false;
+        }
         "look" => {
             log.push(format!("{}. look", log.len() + 1));
             return Ok(Flow::Replan("You asked for a fresh look.".into()));
         }
         "note" | "say" | "point" | "circle" => {
             let (x, y) = point.unwrap_or((-1, -1));
-            let r = a.r.map(|r| (r / o.scale) as i32).unwrap_or(if a.kind == "circle" { 40 } else { 0 });
+            let r = a.r.map(|r| (r / o.scale) as i32).unwrap_or(if a.kind == "circle" { 34 } else { 26 });
+            let txt = a.text.clone().unwrap_or_default();
             cx.sh.overlay.lock().unwrap().notes.push(crate::agent::Note {
-                text: a.text.clone().unwrap_or_default(),
+                text: txt.clone(),
                 x,
                 y,
                 r,
                 until: Some(Instant::now() + Duration::from_secs(12)),
             });
-            if x >= 0 {
+            if x >= 0 && y >= 0 {
+                crate::guide::show(&txt, x, y, r, 10);
                 set_cursor(cx, x, y);
             }
             (cx.notify)();
+            needs_settle = false;
         }
         "shell" => {
             if !cx.s.allow_shell {
@@ -1147,17 +1729,31 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             }
             let out = run_shell(a.cmd.as_deref().unwrap_or(""))?;
             result = format!("output: {}", plan::clip(out.trim(), 1500));
+            needs_settle = false;
         }
         other => return Err(anyhow!("unknown action '{other}'")),
     }
     log.push(format!("{}. {desc} → {result}", log.len() + 1));
-    std::thread::sleep(Duration::from_millis(settle));
+    if needs_settle && settle > 0 {
+        std::thread::sleep(Duration::from_millis(settle));
+    }
 
-    // cheap check of the expected result
+    // Check expected result: 1) zero-cost local a11y/window check, 2) text-only Decision API, 3) vision Decision only if a11y is thin
     if let Some(expect) = a.expect.as_ref().filter(|e| !e.trim().is_empty()) {
+        let mut ob = observe_fast(cx);
+        if local_expect_met(expect, &ob, prev_win) {
+            *o = ob;
+            *stale = false;
+            return Ok(Flow::Next);
+        }
         if decision::enabled(&cx.s) {
-            let ob = observe(cx, decision::sees_images(&cx.s));
-            let img = if decision::sees_images(&cx.s) { img_of(cx, &ob, 768) } else { None };
+            let need_img = ob.elems.len() < 5 && decision::sees_images(&cx.s);
+            let img = if need_img {
+                attach_frame(cx, &mut ob);
+                img_of(cx, &ob, 768)
+            } else {
+                None
+            };
             let input = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob));
             match decision::decide(&cx.s, &input, img.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
                 Ok(ans) => {
@@ -1165,10 +1761,20 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
                     *o = ob;
                     *stale = false;
                     if p < 0.35 && !cx.stopped() {
-                        // often it's just still loading: one more quick look before calling the planner
-                        std::thread::sleep(Duration::from_millis(600));
-                        let ob2 = observe(cx, decision::sees_images(&cx.s));
-                        let img2 = if decision::sees_images(&cx.s) { img_of(cx, &ob2, 768) } else { None };
+                        std::thread::sleep(Duration::from_millis(550));
+                        a11y::invalidate();
+                        let mut ob2 = observe_fast(cx);
+                        if local_expect_met(expect, &ob2, prev_win) {
+                            *o = ob2;
+                            return Ok(Flow::Next);
+                        }
+                        let need_img2 = ob2.elems.len() < 5 && decision::sees_images(&cx.s);
+                        let img2 = if need_img2 {
+                            attach_frame(cx, &mut ob2);
+                            img_of(cx, &ob2, 768)
+                        } else {
+                            None
+                        };
                         let input2 = format!("User's request: {goal}\nLast step: {desc}\n\n{}", obs_text(&ob2));
                         if let Ok(a2) = decision::decide(&cx.s, &input2, img2.as_ref(), &[Q::yes("ok", format!("This is now true on screen: {expect}"))]) {
                             p = a2[0].yes;

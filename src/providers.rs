@@ -183,8 +183,17 @@ fn data_url(img: &ImageData) -> String {
     format!("data:image/jpeg;base64,{}", img.jpeg_b64)
 }
 
-/// Providers that rejected `reasoning_effort` this session.
+/// Providers that rejected `reasoning_effort` or `thinkingConfig` this session.
 static NO_REASONING_OPT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Providers that rejected `response_format: json_object` this session.
+static NO_JSON_MODE: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn supports_json_mode(prov_id: &str) -> bool {
+    matches!(
+        prov_id,
+        "openai" | "deepseek" | "groq" | "openrouter" | "together" | "fireworks" | "cerebras" | "mistral" | "xai" | "ollama" | "lmstudio"
+    )
+}
 
 /// Send a chat request. `on_delta` receives text as it streams in.
 pub fn chat(
@@ -204,17 +213,42 @@ pub fn chat(
     let t0 = std::time::Instant::now();
     // ask for short hidden reasoning unless this provider said it doesn't take the option
     let fast = s.fast_reasoning && !NO_REASONING_OPT.lock().unwrap().contains(&prov.id);
+    let want_json = json_mode && supports_json_mode(&prov.id) && !NO_JSON_MODE.lock().unwrap().contains(&prov.id);
     let mut res = match prov.wire {
-        Wire::OpenAi => match openai_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, fast, cancel, on_delta) {
-            Err(e) if fast && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
-                crate::log::info(&format!("{} doesn't take reasoning_effort; retrying without it", prov.name));
-                NO_REASONING_OPT.lock().unwrap().insert(prov.id.clone());
-                openai_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, false, cancel, on_delta)
+        Wire::OpenAi => match openai_chat(&prov, &mref.model, msgs, max_tokens, want_json, stream, fast, cancel, on_delta) {
+            Err(e) if (fast || want_json) && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
+                let m = e.to_string().to_lowercase();
+                let mut next_fast = fast;
+                let mut next_json = want_json;
+                if fast && (m.contains("reasoning") || !want_json) {
+                    crate::log::info(&format!("{} doesn't take reasoning_effort; retrying without it", prov.name));
+                    NO_REASONING_OPT.lock().unwrap().insert(prov.id.clone());
+                    next_fast = false;
+                }
+                if want_json && (m.contains("response_format") || m.contains("json") || !next_fast) {
+                    crate::log::info(&format!("{} doesn't take json_object; retrying without it", prov.name));
+                    NO_JSON_MODE.lock().unwrap().insert(prov.id.clone());
+                    next_json = false;
+                }
+                if next_fast == fast && next_json == want_json {
+                    NO_REASONING_OPT.lock().unwrap().insert(prov.id.clone());
+                    NO_JSON_MODE.lock().unwrap().insert(prov.id.clone());
+                    next_fast = false;
+                    next_json = false;
+                }
+                openai_chat(&prov, &mref.model, msgs, max_tokens, next_json, stream, next_fast, cancel, on_delta)
             }
             r => r,
         },
         Wire::Anthropic => anthropic_chat(&prov, &mref.model, msgs, max_tokens, stream, cancel, on_delta),
-        Wire::Gemini => gemini_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, cancel, on_delta),
+        Wire::Gemini => match gemini_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, fast, cancel, on_delta) {
+            Err(e) if fast && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
+                crate::log::info(&format!("{} doesn't take thinkingConfig; retrying without it", prov.name));
+                NO_REASONING_OPT.lock().unwrap().insert(prov.id.clone());
+                gemini_chat(&prov, &mref.model, msgs, max_tokens, json_mode, stream, false, cancel, on_delta)
+            }
+            r => r,
+        },
     }?;
     res.usage.calls = 1;
     res.usage.cost = crate::usage::cost_of(s, &mref.model, res.usage.input, res.usage.output, res.usage.cached);
@@ -304,7 +338,10 @@ fn openai_chat(
         // reasoning models otherwise think for many seconds before the first action
         body["reasoning_effort"] = json!("low");
     }
-    if json_mode && prov.id == "openai" {
+    if prov.id == "openai" {
+        body["prompt_cache_key"] = json!("glide-v6");
+    }
+    if json_mode {
         body["response_format"] = json!({"type": "json_object"});
     }
     if stream {
@@ -454,6 +491,7 @@ fn gemini_chat(
     max_tokens: u32,
     json_mode: bool,
     stream: bool,
+    fast: bool,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ChatResult> {
@@ -473,6 +511,9 @@ fn gemini_chat(
     let mut gen = json!({"maxOutputTokens": max_tokens});
     if json_mode {
         gen["responseMimeType"] = json!("application/json");
+    }
+    if fast {
+        gen["thinkingConfig"] = json!({"thinkingBudget": 0});
     }
     let body = json!({
         "systemInstruction": {"parts": [{"text": system}]},
@@ -567,4 +608,45 @@ pub fn fetch_models(prov: &Provider) -> Result<Vec<String>> {
     }
     out.sort();
     Ok(out)
+}
+
+/// POST {base}/audio/transcriptions (OpenAI / Groq Whisper-compatible multipart upload).
+pub fn transcribe_wav(s: &Settings, wav: &[u8]) -> Result<String> {
+    let prov = s
+        .provider(&s.cloud_stt_provider)
+        .ok_or_else(|| anyhow!("Unknown cloud STT provider '{}'", s.cloud_stt_provider))?
+        .clone();
+    let model = if s.cloud_stt_model.trim().is_empty() { "whisper-large-v3-turbo" } else { s.cloud_stt_model.trim() };
+    let boundary = "----GlideAudioBoundary7f3a9c";
+    let mut body: Vec<u8> = Vec::with_capacity(wav.len() + 512);
+    let push_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
+        buf.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n").as_bytes());
+    };
+    push_field(&mut body, "model", model);
+    push_field(&mut body, "language", "en");
+    push_field(&mut body, "response_format", "json");
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let url = format!("{}/audio/transcriptions", prov.base_url.trim_end_matches('/'));
+    let ct = format!("multipart/form-data; boundary={boundary}");
+    let headers = extra_headers(&prov);
+    let t0 = std::time::Instant::now();
+    let resp = with_keys(&prov, |key| {
+        let mut rb = agent().post(&url).header("content-type", &ct);
+        if !key.is_empty() {
+            rb = rb.header("authorization", &format!("Bearer {key}"));
+        }
+        for (k, v) in &headers {
+            rb = rb.header(k, v);
+        }
+        Ok(rb.send(&body[..])?)
+    })?;
+    let v: Value = resp.into_body().read_json()?;
+    let text = v["text"].as_str().unwrap_or("").trim().to_string();
+    crate::log::info(&format!("stt {}:{} {}ms -> {}", prov.id, model, t0.elapsed().as_millis(), text));
+    Ok(text)
 }

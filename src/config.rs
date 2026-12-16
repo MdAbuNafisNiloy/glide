@@ -148,6 +148,62 @@ pub enum TtsEngine {
     Cloud,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttEngine {
+    /// Small 40 MB offline Vosk model (lowest CPU, live streaming partials).
+    VoskSmall,
+    /// Larger offline Vosk model (better accuracy, ~1.8 GB).
+    VoskLarge,
+    /// Offline whisper.cpp on VAD-segmented speech (high accuracy in noisy rooms).
+    WhisperLocal,
+    /// Fast cloud Whisper (/audio/transcriptions on Groq or OpenAI, ~150 ms).
+    WhisperCloud,
+}
+
+impl SttEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            SttEngine::VoskSmall => "Vosk Small (offline, 40 MB, instant)",
+            SttEngine::VoskLarge => "Vosk Accurate (offline, 1.8 GB)",
+            SttEngine::WhisperLocal => "Whisper Local (offline, accurate in noise)",
+            SttEngine::WhisperCloud => "Whisper Cloud (Groq/OpenAI, ~150 ms, best accuracy)",
+        }
+    }
+    pub const ALL: [SttEngine; 4] = [
+        SttEngine::VoskSmall,
+        SttEngine::VoskLarge,
+        SttEngine::WhisperLocal,
+        SttEngine::WhisperCloud,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceMode {
+    /// Always listening (with VAD noise gate + decision filter).
+    AlwaysOn,
+    /// Only triggers on "Hey Glide" / "Glide", then stays hot for follow-ups.
+    WakeWord,
+    /// Hold push-to-talk hotkey, release to send (zero false triggers).
+    PushToTalk,
+}
+
+impl VoiceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            VoiceMode::AlwaysOn => "Always listening (with noise gate)",
+            VoiceMode::WakeWord => "Wake word ('Hey Glide') + follow-up window",
+            VoiceMode::PushToTalk => "Push-to-talk hotkey",
+        }
+    }
+    pub const ALL: [VoiceMode; 3] = [
+        VoiceMode::AlwaysOn,
+        VoiceMode::WakeWord,
+        VoiceMode::PushToTalk,
+    ];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Price {
     pub model: String,
@@ -168,6 +224,8 @@ pub struct Settings {
     pub settings_version: u32,
     pub providers: Vec<Provider>,
     pub main: ModelRef,
+    /// Optional faster/cheaper model for Q&A, summaries and simple tasks (falls back to `main`).
+    pub quick: ModelRef,
     pub decision_kind: DecisionKind,
     pub decision: ModelRef,
     /// Ask the decision model to route requests (question vs computer task) before the main model.
@@ -205,6 +263,19 @@ pub struct Settings {
     pub speak_progress: bool,
 
     pub voice_enabled: bool,
+    pub stt_engine: SttEngine,
+    pub voice_mode: VoiceMode,
+    /// Push-to-talk key name (e.g. "alt_r", "f9", "ctrl+alt+space").
+    pub ptt_key: String,
+    /// Seconds to stay attentive without wake word after Glide speaks or finishes.
+    pub follow_up_secs: u64,
+    /// Whisper model file name for WhisperLocal ("ggml-tiny.en.bin" or "ggml-base.en.bin").
+    pub whisper_model: String,
+    /// Provider and model for WhisperCloud (/audio/transcriptions).
+    pub cloud_stt_provider: String,
+    pub cloud_stt_model: String,
+    /// Play tiny synthesized sound cues for wake, done, approval and alerts.
+    pub earcons: bool,
     pub stt_model_dir: String,
     pub tts_engine: TtsEngine,
     pub piper_voice: String,
@@ -215,6 +286,19 @@ pub struct Settings {
     pub cloud_voice_model: String,
     pub cloud_voice: String,
     pub cloud_voice_style: String,
+
+    /// Draw numbered Set-of-Mark tags on screenshots sent to vision models.
+    pub som_tags: bool,
+    /// Send cropped diff regions instead of full screens when only a small area changed.
+    pub diff_crop: bool,
+    /// Launch Chromium-based browsers with --force-renderer-accessibility.
+    pub chromium_a11y: bool,
+    /// Auto-learn repeated multi-step tasks as zero-cost local routines.
+    pub auto_learn_routines: bool,
+    /// Enable proactive background engine (timers, reminders, window watchers).
+    pub proactive_enabled: bool,
+    /// Show subtle 1-click Island quick-actions when useful text/errors are copied.
+    pub proactive_clipboard: bool,
 
     pub prices: Vec<Price>,
     pub stream: bool,
@@ -229,6 +313,7 @@ impl Default for Settings {
         Settings {
             providers: crate::providers::presets(),
             main: ModelRef { provider: "meta".into(), model: "muse-ember-1.1".into() },
+            quick: ModelRef { provider: String::new(), model: String::new() },
             decision_kind: DecisionKind::GeminiDecisions,
             decision: ModelRef { provider: "gemini".into(), model: "gemini-decision-1".into() },
             use_router: true,
@@ -254,6 +339,14 @@ impl Default for Settings {
             allow_shell: true,
             shell_without_asking: true,
             voice_enabled: true,
+            stt_engine: SttEngine::VoskSmall,
+            voice_mode: VoiceMode::AlwaysOn,
+            ptt_key: "f9".into(),
+            follow_up_secs: 12,
+            whisper_model: "ggml-base.en.bin".into(),
+            cloud_stt_provider: "groq".into(),
+            cloud_stt_model: "whisper-large-v3-turbo".into(),
+            earcons: true,
             stt_model_dir: String::new(),
             tts_engine: TtsEngine::System,
             piper_voice: "en_GB-alan-medium".into(),
@@ -263,6 +356,12 @@ impl Default for Settings {
             cloud_voice_model: "gpt-4o-mini-tts".into(),
             cloud_voice: "fable".into(),
             cloud_voice_style: DEFAULT_VOICE_STYLE.into(),
+            som_tags: true,
+            diff_crop: true,
+            chromium_a11y: true,
+            auto_learn_routines: true,
+            proactive_enabled: true,
+            proactive_clipboard: true,
             prices: vec![
                 Price { model: "gemini-decision-1".into(), input: 0.10, output: 0.0, cached: 0.0 },
             ],
@@ -277,7 +376,7 @@ impl Default for Settings {
 pub const DEFAULT_VOICE_STYLE: &str = "A calm, quick, confident AI assistant with a dry wit. Crisp diction, brisk pace, warm but never chatty.";
 
 /// Bumped when a release changes defaults that existing settings files should pick up.
-pub const SETTINGS_VERSION: u32 = 2;
+pub const SETTINGS_VERSION: u32 = 3;
 
 pub fn config_dir() -> PathBuf {
     if let Ok(p) = std::env::var("GLIDE_HOME") {
@@ -332,7 +431,7 @@ impl Settings {
             }),
             Err(_) => Settings::default(),
         };
-        if s.settings_version < SETTINGS_VERSION {
+        if s.settings_version < 2 {
             // Glide 0.5: faster defaults. Harmless commands no longer ask, replies are
             // shorter, steps aren't read out loud (so the mic keeps listening).
             s.shell_without_asking = true;
@@ -348,6 +447,18 @@ impl Settings {
             s.real_mouse = true;
             s.fast_reasoning = true;
             s.pause_on_user = true;
+        }
+        if s.settings_version < SETTINGS_VERSION {
+            // Glide 0.6: enable Jarvis engine defaults on upgrade.
+            s.som_tags = true;
+            s.diff_crop = true;
+            s.chromium_a11y = true;
+            s.auto_learn_routines = true;
+            s.proactive_enabled = true;
+            s.earcons = true;
+            if s.follow_up_secs == 0 {
+                s.follow_up_secs = 12;
+            }
             s.settings_version = SETTINGS_VERSION;
             let _ = s.save();
         }
@@ -380,9 +491,22 @@ impl Settings {
         self.prices.iter().find(|p| p.model == model)
     }
 
+    /// Fast/cheap model for Q&A and lightweight tasks; falls back to `main` if unset.
+    pub fn quick_model(&self) -> &ModelRef {
+        if !self.quick.provider.trim().is_empty() && !self.quick.model.trim().is_empty() {
+            &self.quick
+        } else {
+            &self.main
+        }
+    }
+
     pub fn stt_dir(&self) -> PathBuf {
         if self.stt_model_dir.trim().is_empty() {
-            data_dir().join("voice").join("vosk-model-small-en-us-0.15")
+            let name = match self.stt_engine {
+                SttEngine::VoskLarge => crate::voice::models::VOSK_MODEL_LARGE,
+                _ => crate::voice::models::VOSK_MODEL,
+            };
+            data_dir().join("voice").join(name)
         } else {
             PathBuf::from(self.stt_model_dir.trim())
         }
