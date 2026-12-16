@@ -53,6 +53,11 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.8.3
+
+- **No more terminals.** Asked to open a drawing app, Live clicked around the dock and then opened a terminal 5 times to type `pinta || drawing`. Live now has an `open_app` tool that uses Glide's own launcher (finds the installed app, or focuses it if it's open). Terminal shortcuts, the Super key and shell commands from Live are refused.
+- **No repeated bursts.** The same burst of clicks sent again within 10 s is refused, and Live is told to look at the screen and try something else.
+
 ## What's new in 0.8.2
 
 - **Gemini Live stays on.** Stopping Live (the island's stop button, the menu, or the words "stop live") used to switch it off for good, and Glide fell back to the small offline recognizer, which mishears a lot ("delete the unsaved files" became "remove that are out on sept files"). Stopping now lasts only until Glide restarts, a dropped connection reconnects by itself after 15 s, and the island says "Local mic · Live offline" whenever the offline recognizer is the one listening. Updating switches Live back on.

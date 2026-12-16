@@ -164,7 +164,7 @@ Rules:\n\
 2. QUICK THINGS YOU DO YOURSELF with `act_burst`, right away: anything on the screen you see now that takes a few actions (click a button, type into a field, press keys, scroll, open a menu, a small drawing). Point on the 0-1000 grid over the whole screen; double-click is {{\"do\":\"click\",\"n\":2}}. Then watch the next frames: if it worked, do the next part; if not, try once more differently.\n\
 3. BIG JOBS go to `delegate_task`: several apps, long forms, writing a long text, anything over ~10 steps or needing exact element lists. Put the whole request in one goal.\n\
 4. WHILE A TASK RUNS: more about the same thing (\"finish it\", \"make the text bigger\", \"no, the other one\") is `steer_task`, never a new delegate_task. \"Stop\" is `stop_task`. Only a completely different request is a new delegate_task.\n\
-5. Use URLs and keyboard shortcuts when they are faster than clicking (ctrl+l then a URL, ctrl+t, ctrl+w, ctrl+f).\n\
+5. To OPEN an app or site call `open_app` (no dock, no app menu, no Super key, NEVER a terminal or shell command). If an act_burst result is refused, do what the refusal says. After each act_burst wait for the next frames before sending another; never send the same burst twice. Use URLs and keyboard shortcuts when they are faster than clicking (ctrl+l then a URL, ctrl+t, ctrl+w, ctrl+f).\n\
 6. OUTPUT CARD: to show, write, color, resize, pin or clear text on screen, call `update_output`.\n\
 7. Never call a tool for speech that was not clearly meant for you."
     );
@@ -223,6 +223,17 @@ Rules:\n\
                                 }
                             },
                             "required": ["actions_json"]
+                        }
+                    },
+                    {
+                        "name": "open_app",
+                        "description": "Open (or focus, if already open) an installed app or a website by name, e.g. \"Drawing\", \"Pinta\", \"Gmail\", \"youtube.com\". The ONLY way to open apps: never use the dock, the app menu, the Super key or a terminal for that.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "name": { "type": "STRING", "description": "App or site name" }
+                            },
+                            "required": ["name"]
                         }
                     },
                     {
@@ -748,6 +759,10 @@ fn dispatch_live_tool(
             let parsed: Result<Vec<Action>, _> = serde_json::from_str(raw);
             match parsed {
                 Ok(actions) if !actions.is_empty() => {
+                    if let Some(why) = burst_refusal(&actions, raw) {
+                        crate::log::info(&format!("live: refused burst ({why})"));
+                        return why;
+                    }
                     if sh.busy.load(Ordering::SeqCst) {
                         return "A task is running and using the mouse: use steer_task, or stop_task first.".into();
                     }
@@ -760,6 +775,15 @@ fn dispatch_live_tool(
                 Ok(_) => "no actions provided".into(),
                 Err(e) => format!("invalid actions_json: {e}"),
             }
+        }
+        "open_app" => {
+            let app = args["name"].as_str().unwrap_or("").trim();
+            if app.is_empty() {
+                return "empty name".into();
+            }
+            // Glide's own launcher: finds the installed app (or the website) and
+            // focuses it if it is already open. No terminal, no menus, no guessing.
+            dispatch_live_tool("delegate_task", &serde_json::json!({"goal": format!("open {app}")}), s, sh, agent_tx, notify)
         }
         "delegate_task" => {
             let goal = args["goal"].as_str().unwrap_or("").trim().to_string();
@@ -895,5 +919,48 @@ mod tests {
         assert!(decls.iter().any(|d| d["name"] == "act_burst"));
         assert!(decls.iter().any(|d| d["name"] == "update_output"));
         assert!(decls.iter().any(|d| d["name"] == "delegate_task"));
+    }
+}
+
+
+/// Things Live must not do with raw input: open terminals or the launcher to
+/// start apps, type shell commands, or fire the same burst again right away.
+fn burst_refusal(actions: &[Action], raw: &str) -> Option<String> {
+    for a in actions {
+        let keys = a.keys.as_deref().unwrap_or("").to_lowercase().replace(' ', "");
+        if keys.contains("ctrl+alt+t") || (a.kind == "key" && matches!(keys.as_str(), "super" | "super_l" | "super_r" | "meta" | "win" | "cmd")) {
+            return Some("Refused: don't open a terminal or the app menu. Call open_app with the app's name.".into());
+        }
+        let text = a.text.as_deref().unwrap_or("").to_lowercase();
+        if text.contains("||") || text.contains("&&") || text.starts_with("sudo ") {
+            return Some("Refused: no shell commands. Call open_app with the app's name.".into());
+        }
+    }
+    static LAST: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
+    let key: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut g = LAST.lock().unwrap();
+    g.retain(|(_, t)| t.elapsed() < Duration::from_secs(10));
+    if g.iter().any(|(k, _)| *k == key) {
+        return Some("Refused: you just did exactly this and it didn't help. Look at the screen and try something different, or delegate_task.".into());
+    }
+    g.push((key, Instant::now()));
+    None
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+    fn acts(j: &str) -> Vec<Action> {
+        serde_json::from_str(j).unwrap()
+    }
+    #[test]
+    fn no_terminals_no_repeats() {
+        let t = r#"[{"do":"key","keys":"ctrl+alt+t"}]"#;
+        assert!(burst_refusal(&acts(t), t).is_some());
+        let sh = r#"[{"do":"type","text":"pinta || drawing","enter":true}]"#;
+        assert!(burst_refusal(&acts(sh), sh).is_some());
+        let c = r#"[{"do":"click","x":431,"y":966}]"#;
+        assert!(burst_refusal(&acts(c), c).is_none());
+        assert!(burst_refusal(&acts(c), c).is_some());
     }
 }
