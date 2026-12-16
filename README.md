@@ -53,6 +53,12 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.9.1
+
+- **Live's actions run in the order it asked, once.** Live often sends a batch of 4–5 actions and then, before they finish, the same batch again. They all queued up and ran late, interleaved and twice: the email address was typed three times and Send was clicked before the text was in. Actions now run strictly in order, and a new batch cancels what's left of the previous one.
+- Live is told to send one action at a time and never claim something is sent unless a result shows it.
+- Every Live action logs how long it took and what it returned, to find what is still slow.
+
 ## What's new in 0.9.0: Gemini Live drives
 
 - **Live does the work itself.** Gemini Live now has a full set of instant computer tools that need no other AI call:

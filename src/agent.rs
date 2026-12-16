@@ -2830,7 +2830,12 @@ pub fn run_burst_actions(
         web_win: None,
         stats: Stats::default(),
     };
+    let t_obs = Instant::now();
     let mut obs = observe_fast(&cx);
+    let obs_ms = t_obs.elapsed().as_millis();
+    if obs_ms > 400 {
+        crate::log::info(&format!("  live: looking at the window took {obs_ms} ms"));
+    }
     // Live points in Gemini's own 0-1000 grid over the whole screen: turn it
     // into real pixels here, so a click never lands off screen or on the panel
     obs.scale = 1.0;

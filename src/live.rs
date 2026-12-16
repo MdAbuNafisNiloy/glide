@@ -161,7 +161,7 @@ pub fn build_setup_payload(s: &Settings, resumption_handle: Option<&str>) -> Val
 You continuously hear the user's microphone and see their desktop screen frames.\n\
 Rules:\n\
 1. LISTEN FILTER: most of what you hear is NOT for you (TV, videos, music, people talking to each other). Do nothing unless the user clearly speaks to you. Never speak; act and stay silent.\n\
-2. YOU OPERATE THE COMPUTER YOURSELF, right away, with the fast tools (they take milliseconds and need no other AI): see_screen, click, type_text, press_keys, scroll, open_app, open_url, switch_window, draw. Do whole tasks this way: open the app or site, see_screen, click by id, type, check the next frames, continue. Prefer open_url with a full URL (search pages, Gmail compose URL) and keyboard shortcuts over many clicks. Call one tool at a time and look at its result before the next.\n\
+2. YOU OPERATE THE COMPUTER YOURSELF, right away, with the fast tools (they take milliseconds and need no other AI): see_screen, click, type_text, press_keys, scroll, open_app, open_url, switch_window, draw. Do whole tasks this way: open the app or site, see_screen, click by id, type, check the next frames, continue. Prefer open_url with a full URL (search pages, Gmail compose URL) and keyboard shortcuts over many clicks. Call ONE computer tool per turn and read its result before the next; a new batch cancels the unfinished rest of the previous one. Never say something is done or sent unless a tool result shows it.\n\
 3. HELP: call `delegate_task` only for long jobs (more than ~15 steps, writing a long document, work across several apps) or after the same part failed twice with your own tools. Put the whole request in one goal.\n\
 4. WHILE A DELEGATED TASK RUNS: more about the same thing (\"finish it\", \"make the text bigger\") is `steer_task`; \"stop\" is `stop_task`. Don't use the mouse tools until it ends.\n\
 5. To OPEN an app call `open_app`; NEVER use the dock, the app menu, the Super key or a terminal for that. If a tool result says Refused, do what it says. Never send the same action twice in a row when it didn't work: see_screen and try another way.\n\
@@ -805,6 +805,8 @@ fn handle_server_json(
     }
 
     if let Some(calls) = v["toolCall"]["functionCalls"].as_array() {
+        // a new batch replaces whatever of the previous batch hasn't run yet
+        let batch = BATCH.fetch_add(1, Ordering::SeqCst) + 1;
         for call in calls {
             let id = call["id"].as_str().unwrap_or("").to_string();
             let name = call["name"].as_str().unwrap_or("").to_string();
@@ -819,14 +821,26 @@ fn handle_server_json(
             let agent_tx2 = agent_tx.clone();
             let notify2 = notify.clone();
             let res_tx = tool_res_tx.clone();
-            std::thread::spawn(move || {
-                let result = dispatch_live_tool(&name, &args, &s2, &sh2, &agent_tx2, &notify2);
+            let job = move || {
+                let t0 = Instant::now();
+                let result = if HANDS_TOOLS.contains(&name.as_str()) && batch < BATCH.load(Ordering::SeqCst) {
+                    "Skipped: replaced by your newer actions.".to_string()
+                } else {
+                    dispatch_live_tool(&name, &args, &s2, &sh2, &agent_tx2, &notify2)
+                };
+                crate::log::info(&format!("live tool {name} -> {} ms: {}", t0.elapsed().as_millis(), crate::plan::clip(&result.replace('\n', " / "), 220)));
                 let _ = res_tx.send(json!({
                     "id": id,
                     "name": name,
                     "response": { "result": result }
                 }));
-            });
+            };
+            if HANDS_TOOLS.contains(&name.as_str()) {
+                // one pair of hands: run in the order Live asked, one at a time
+                hands_queue().lock().unwrap().send(Box::new(job)).ok();
+            } else {
+                std::thread::spawn(job);
+            }
         }
     }
 }
@@ -1185,4 +1199,22 @@ fn live_burst(s: &Settings, sh: &Arc<Shared>, agent_tx: &Sender<Ev>, notify: &No
         Ok(msg) => msg,
         Err(e) => format!("error: {e}"),
     }
+}
+
+
+/// Tools that use the mouse/keyboard or read the screen: run in order.
+const HANDS_TOOLS: &[&str] = &["act_burst", "see_screen", "click", "type_text", "press_keys", "scroll", "open_app", "open_url", "switch_window", "draw"];
+static BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+type Job = Box<dyn FnOnce() + Send>;
+fn hands_queue() -> &'static std::sync::Mutex<Sender<Job>> {
+    static Q: std::sync::OnceLock<std::sync::Mutex<Sender<Job>>> = std::sync::OnceLock::new();
+    Q.get_or_init(|| {
+        let (tx, rx) = channel::<Job>();
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        std::sync::Mutex::new(tx)
+    })
 }
