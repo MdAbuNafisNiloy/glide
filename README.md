@@ -53,6 +53,17 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.9.0: Gemini Live drives
+
+- **Live does the work itself.** Gemini Live now has a full set of instant computer tools that need no other AI call:
+  - `see_screen`: every button, link, field and menu of the active window with an id and position, plus the open windows;
+  - `click`: by id (exact), by label ("Send"), or by x/y for canvases;
+  - `type_text`, `press_keys`, `scroll`, `switch_window`, `draw`;
+  - `open_app` and `open_url`, which reuse the open browser window.
+- **The big model only helps.** Live hands a job to the planner model only for long work (more than about 15 steps, long writing, several apps) or after the same part fails twice with its own tools.
+- **One pair of hands.** Live's tool calls run one at a time, never on top of each other or of a running task.
+- An identical action three times in 10 s is refused as a loop.
+
 ## What's new in 0.8.3
 
 - **No more terminals.** Asked to open a drawing app, Live clicked around the dock and then opened a terminal 5 times to type `pinta || drawing`. Live now has an `open_app` tool that uses Glide's own launcher (finds the installed app, or focuses it if it's open). Terminal shortcuts, the Super key and shell commands from Live are refused.

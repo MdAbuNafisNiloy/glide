@@ -161,10 +161,10 @@ pub fn build_setup_payload(s: &Settings, resumption_handle: Option<&str>) -> Val
 You continuously hear the user's microphone and see their desktop screen frames.\n\
 Rules:\n\
 1. LISTEN FILTER: most of what you hear is NOT for you (TV, videos, music, people talking to each other). Do nothing unless the user clearly speaks to you. Never speak; act and stay silent.\n\
-2. QUICK THINGS YOU DO YOURSELF with `act_burst`, right away: anything on the screen you see now that takes a few actions (click a button, type into a field, press keys, scroll, open a menu, a small drawing). Point on the 0-1000 grid over the whole screen; double-click is {{\"do\":\"click\",\"n\":2}}. Then watch the next frames: if it worked, do the next part; if not, try once more differently.\n\
-3. BIG JOBS go to `delegate_task`: several apps, long forms, writing a long text, anything over ~10 steps or needing exact element lists. Put the whole request in one goal.\n\
-4. WHILE A TASK RUNS: more about the same thing (\"finish it\", \"make the text bigger\", \"no, the other one\") is `steer_task`, never a new delegate_task. \"Stop\" is `stop_task`. Only a completely different request is a new delegate_task.\n\
-5. To OPEN an app or site call `open_app` (no dock, no app menu, no Super key, NEVER a terminal or shell command). If an act_burst result is refused, do what the refusal says. After each act_burst wait for the next frames before sending another; never send the same burst twice. Use URLs and keyboard shortcuts when they are faster than clicking (ctrl+l then a URL, ctrl+t, ctrl+w, ctrl+f).\n\
+2. YOU OPERATE THE COMPUTER YOURSELF, right away, with the fast tools (they take milliseconds and need no other AI): see_screen, click, type_text, press_keys, scroll, open_app, open_url, switch_window, draw. Do whole tasks this way: open the app or site, see_screen, click by id, type, check the next frames, continue. Prefer open_url with a full URL (search pages, Gmail compose URL) and keyboard shortcuts over many clicks. Call one tool at a time and look at its result before the next.\n\
+3. HELP: call `delegate_task` only for long jobs (more than ~15 steps, writing a long document, work across several apps) or after the same part failed twice with your own tools. Put the whole request in one goal.\n\
+4. WHILE A DELEGATED TASK RUNS: more about the same thing (\"finish it\", \"make the text bigger\") is `steer_task`; \"stop\" is `stop_task`. Don't use the mouse tools until it ends.\n\
+5. To OPEN an app call `open_app`; NEVER use the dock, the app menu, the Super key or a terminal for that. If a tool result says Refused, do what it says. Never send the same action twice in a row when it didn't work: see_screen and try another way.\n\
 6. OUTPUT CARD: to show, write, color, resize, pin or clear text on screen, call `update_output`.\n\
 7. Never call a tool for speech that was not clearly meant for you."
     );
@@ -207,6 +207,92 @@ Rules:\n\
             },
             "tools": [{
                 "functionDeclarations": [
+                    {
+                        "name": "see_screen",
+                        "description": "Instant (no AI call). The open windows and every button, link, field and menu of the active window with an id, its text/value and its position on the 0-1000 grid. Call it before clicking in normal apps and web pages; then click by id.",
+                        "parameters": { "type": "OBJECT", "properties": {} }
+                    },
+                    {
+                        "name": "click",
+                        "description": "Click something. Give ONE of: id (from see_screen, exact), label (visible text or name, e.g. \"Compose\", \"Send\", \"Search box\"; Glide finds it), or x,y on the 0-1000 grid (canvas only). double/right for double or right click.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "id": { "type": "INTEGER" },
+                                "label": { "type": "STRING" },
+                                "x": { "type": "NUMBER" },
+                                "y": { "type": "NUMBER" },
+                                "double": { "type": "BOOLEAN" },
+                                "right": { "type": "BOOLEAN" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "type_text",
+                        "description": "Type text. Optionally click a field first (id or label). enter=true presses Enter after.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "text": { "type": "STRING" },
+                                "id": { "type": "INTEGER" },
+                                "label": { "type": "STRING" },
+                                "enter": { "type": "BOOLEAN" }
+                            },
+                            "required": ["text"]
+                        }
+                    },
+                    {
+                        "name": "press_keys",
+                        "description": "Press a key or shortcut, e.g. \"Enter\", \"ctrl+t\", \"ctrl+l\", \"alt+left\", \"Escape\", \"ctrl+a\". repeat for several presses.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "keys": { "type": "STRING" },
+                                "repeat": { "type": "INTEGER" }
+                            },
+                            "required": ["keys"]
+                        }
+                    },
+                    {
+                        "name": "scroll",
+                        "description": "Scroll the active window (or over an element by label). direction up/down/left/right, amount in notches (default 5).",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "direction": { "type": "STRING" },
+                                "amount": { "type": "INTEGER" },
+                                "label": { "type": "STRING" }
+                            },
+                            "required": ["direction"]
+                        }
+                    },
+                    {
+                        "name": "open_url",
+                        "description": "Open a web address in the browser (reuses the browser window). Fastest way to any site or search: e.g. https://mail.google.com/mail/?view=cm&to=a@b.com&su=Hi&body=Text , https://www.youtube.com/results?search_query=lofi , https://www.google.com/search?q=weather",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": { "url": { "type": "STRING" } },
+                            "required": ["url"]
+                        }
+                    },
+                    {
+                        "name": "switch_window",
+                        "description": "Bring an open window to the front by part of its title or app name.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": { "title": { "type": "STRING" } },
+                            "required": ["title"]
+                        }
+                    },
+                    {
+                        "name": "draw",
+                        "description": "Draw freehand strokes in the active drawing app with the current tool. strokes_json is a JSON array of strokes, each a list of [x,y] points on the 0-1000 grid, e.g. [[[400,300],[600,300],[600,500]],[[450,350],[550,350]]]. Use many points for curves.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": { "strokes_json": { "type": "STRING" } },
+                            "required": ["strokes_json"]
+                        }
+                    },
                     {
                         "name": "act_burst",
                         "description": "Do 1 to 25 quick actions on the screen right now: click, type, key, scroll, drag, stroke, wait. You see the result in the next screen frames.",
@@ -755,23 +841,14 @@ fn dispatch_live_tool(
 ) -> String {
     match name {
         "act_burst" => {
-            let raw = args["actions_json"].as_str().unwrap_or("[]");
+            let raw_owned = match &args["actions_json"] {
+                Value::String(t) => t.clone(),
+                v => v.to_string(),
+            };
+            let raw = raw_owned.as_str();
             let parsed: Result<Vec<Action>, _> = serde_json::from_str(raw);
             match parsed {
-                Ok(actions) if !actions.is_empty() => {
-                    if let Some(why) = burst_refusal(&actions, raw) {
-                        crate::log::info(&format!("live: refused burst ({why})"));
-                        return why;
-                    }
-                    if sh.busy.load(Ordering::SeqCst) {
-                        return "A task is running and using the mouse: use steer_task, or stop_task first.".into();
-                    }
-                    sh.stop.store(false, Ordering::SeqCst);
-                    match agent::run_burst_actions(s, sh, agent_tx, notify, &actions) {
-                        Ok(msg) => msg,
-                        Err(e) => format!("error: {e}"),
-                    }
-                }
+                Ok(actions) if !actions.is_empty() => live_burst(s, sh, agent_tx, notify, actions),
                 Ok(_) => "no actions provided".into(),
                 Err(e) => format!("invalid actions_json: {e}"),
             }
@@ -783,7 +860,93 @@ fn dispatch_live_tool(
             }
             // Glide's own launcher: finds the installed app (or the website) and
             // focuses it if it is already open. No terminal, no menus, no guessing.
-            dispatch_live_tool("delegate_task", &serde_json::json!({"goal": format!("open {app}")}), s, sh, agent_tx, notify)
+            let a = if app.contains('.') && !app.contains(' ') {
+                act(json!({"do": "open", "url": app}))
+            } else {
+                act(json!({"do": "open", "app": app}))
+            };
+            let r = live_burst(s, sh, agent_tx, notify, vec![a]);
+            if r.starts_with("error") {
+                // not an installed app: Glide's normal path knows websites by name
+                return dispatch_live_tool("delegate_task", &json!({"goal": format!("open {app}")}), s, sh, agent_tx, notify);
+            }
+            r
+        }
+        "see_screen" => {
+            let (txt, ids) = agent::live_view(s);
+            *LIVE_IDS.lock().unwrap() = ids;
+            txt
+        }
+        "click" => {
+            let mut a = match target_of(args) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            a["do"] = json!("click");
+            if args["double"].as_bool() == Some(true) {
+                a["n"] = json!(2);
+            }
+            if args["right"].as_bool() == Some(true) {
+                a["button"] = json!("right");
+            }
+            live_burst(s, sh, agent_tx, notify, vec![act(a)])
+        }
+        "type_text" => {
+            let text = args["text"].as_str().unwrap_or("");
+            let mut v = vec![];
+            if args.get("id").is_some_and(|x| !x.is_null()) || args.get("label").is_some_and(|x| !x.is_null()) {
+                if let Ok(mut a) = target_of(args) {
+                    a["do"] = json!("click");
+                    v.push(act(a));
+                }
+            }
+            v.push(act(json!({"do": "type", "text": text, "enter": args["enter"].as_bool().unwrap_or(false)})));
+            live_burst(s, sh, agent_tx, notify, v)
+        }
+        "press_keys" => {
+            let keys = args["keys"].as_str().unwrap_or("");
+            let rep = args["repeat"].as_u64().unwrap_or(1).clamp(1, 50);
+            live_burst(s, sh, agent_tx, notify, vec![act(json!({"do": "key", "keys": keys, "repeat": rep}))])
+        }
+        "scroll" => {
+            let n = args["amount"].as_i64().unwrap_or(5).clamp(1, 40) as i32;
+            let (dx, dy) = match args["direction"].as_str().unwrap_or("down").to_lowercase().as_str() {
+                "up" => (0, -n),
+                "left" => (-n, 0),
+                "right" => (n, 0),
+                _ => (0, n),
+            };
+            let mut a = json!({"do": "scroll", "dx": dx, "dy": dy});
+            if let Some(l) = args["label"].as_str() {
+                a["target"] = json!(l);
+            }
+            live_burst(s, sh, agent_tx, notify, vec![act(a)])
+        }
+        "open_url" => {
+            let mut u = args["url"].as_str().unwrap_or("").trim().to_string();
+            if u.is_empty() {
+                return "empty url".into();
+            }
+            if !u.contains("://") {
+                u = format!("https://{u}");
+            }
+            live_burst(s, sh, agent_tx, notify, vec![act(json!({"do": "open", "url": u}))])
+        }
+        "switch_window" => {
+            let t = args["title"].as_str().unwrap_or("");
+            live_burst(s, sh, agent_tx, notify, vec![act(json!({"do": "focus", "window": t}))])
+        }
+        "draw" => {
+            let raw = args["strokes_json"].as_str().map(|s| s.to_string()).unwrap_or_else(|| args["strokes_json"].to_string());
+            let strokes: Vec<Vec<[f64; 2]>> = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => return format!("invalid strokes_json: {e}"),
+            };
+            let v: Vec<Action> = strokes.into_iter().filter(|p| p.len() >= 2).take(60).map(|p| act(json!({"do": "stroke", "points": p}))).collect();
+            if v.is_empty() {
+                return "no strokes".into();
+            }
+            live_burst(s, sh, agent_tx, notify, v)
         }
         "delegate_task" => {
             let goal = args["goal"].as_str().unwrap_or("").trim().to_string();
@@ -916,7 +1079,9 @@ mod tests {
         assert_eq!(p["setup"]["sessionResumption"]["handle"].as_str(), Some("handle-123"));
         assert!(p["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
         let decls = p["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        assert!(decls.iter().any(|d| d["name"] == "act_burst"));
+        for t in ["act_burst", "see_screen", "click", "type_text", "press_keys", "scroll", "open_app", "open_url", "switch_window", "draw", "delegate_task"] {
+            assert!(decls.iter().any(|d| d["name"] == t), "missing tool {t}");
+        }
         assert!(decls.iter().any(|d| d["name"] == "update_output"));
         assert!(decls.iter().any(|d| d["name"] == "delegate_task"));
     }
@@ -940,8 +1105,9 @@ fn burst_refusal(actions: &[Action], raw: &str) -> Option<String> {
     let key: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
     let mut g = LAST.lock().unwrap();
     g.retain(|(_, t)| t.elapsed() < Duration::from_secs(10));
-    if g.iter().any(|(k, _)| *k == key) {
-        return Some("Refused: you just did exactly this and it didn't help. Look at the screen and try something different, or delegate_task.".into());
+    // twice is fine (Enter, scroll, next page); a third identical one in 10 s is a loop
+    if g.iter().filter(|(k, _)| *k == key).count() >= 2 {
+        return Some("Refused: you already did exactly this twice and it didn't help. Call see_screen and try a different way, or delegate_task.".into());
     }
     g.push((key, Instant::now()));
     None
@@ -954,6 +1120,14 @@ mod burst_tests {
         serde_json::from_str(j).unwrap()
     }
     #[test]
+    fn tool_targets() {
+        *LIVE_IDS.lock().unwrap() = vec![(7, 120.0, 340.0)];
+        assert_eq!(target_of(&json!({"id": 7})).unwrap(), json!({"x": 120.0, "y": 340.0}));
+        assert!(target_of(&json!({"id": 8})).is_err());
+        assert_eq!(target_of(&json!({"label": "Send"})).unwrap(), json!({"target": "Send"}));
+        assert_eq!(act(json!({"do": "key", "keys": "ctrl+t", "repeat": 2})).repeat, Some(2));
+    }
+    #[test]
     fn no_terminals_no_repeats() {
         let t = r#"[{"do":"key","keys":"ctrl+alt+t"}]"#;
         assert!(burst_refusal(&acts(t), t).is_some());
@@ -961,6 +1135,54 @@ mod burst_tests {
         assert!(burst_refusal(&acts(sh), sh).is_some());
         let c = r#"[{"do":"click","x":431,"y":966}]"#;
         assert!(burst_refusal(&acts(c), c).is_none());
+        assert!(burst_refusal(&acts(c), c).is_none());
         assert!(burst_refusal(&acts(c), c).is_some());
+    }
+}
+
+
+/// Ids from the last see_screen, with their centres on the 0-1000 grid.
+static LIVE_IDS: std::sync::Mutex<Vec<(u32, f64, f64)>> = std::sync::Mutex::new(Vec::new());
+/// One set of hands: Live may fire several tools at once, they run one by one.
+static HANDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn act(v: Value) -> Action {
+    serde_json::from_value(v).unwrap_or_default()
+}
+
+/// The click target of a tool call: an id from see_screen (exact point), a
+/// label (Glide grounds it), or x/y on the grid.
+fn target_of(args: &Value) -> std::result::Result<Value, String> {
+    if let Some(id) = args["id"].as_u64() {
+        let ids = LIVE_IDS.lock().unwrap();
+        return match ids.iter().find(|(i, _, _)| *i as u64 == id) {
+            Some((_, x, y)) => Ok(json!({"x": x, "y": y})),
+            None => Err(format!("No element #{id}: call see_screen first.")),
+        };
+    }
+    if let Some(l) = args["label"].as_str().filter(|l| !l.trim().is_empty()) {
+        return Ok(json!({"target": l}));
+    }
+    match (args["x"].as_f64(), args["y"].as_f64()) {
+        (Some(x), Some(y)) => Ok(json!({"x": x, "y": y})),
+        _ => Err("Give id, label, or x and y.".into()),
+    }
+}
+
+/// Run Live's actions with Glide's input engine, one tool at a time.
+fn live_burst(s: &Settings, sh: &Arc<Shared>, agent_tx: &Sender<Ev>, notify: &Notify, actions: Vec<Action>) -> String {
+    let raw = serde_json::to_string(&actions).unwrap_or_default();
+    if let Some(why) = burst_refusal(&actions, &raw) {
+        crate::log::info(&format!("live: refused ({why})"));
+        return why;
+    }
+    if sh.busy.load(Ordering::SeqCst) {
+        return "A delegated task is running and using the mouse: use steer_task, or stop_task first.".into();
+    }
+    let _hands = HANDS.lock().unwrap_or_else(|e| e.into_inner());
+    sh.stop.store(false, Ordering::SeqCst);
+    match agent::run_burst_actions(s, sh, agent_tx, notify, &actions) {
+        Ok(msg) => msg,
+        Err(e) => format!("error: {e}"),
     }
 }

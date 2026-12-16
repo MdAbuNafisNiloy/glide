@@ -2750,6 +2750,33 @@ fn run_shell(cmd: &str) -> Result<String> {
 }
 
 /// Fast screen + active window + top accessibility summary for Gemini Live tool calls.
+/// What Live gets from `see_screen`: the windows and the active window's
+/// elements, each with an id and its centre on Gemini's 0-1000 grid. Also
+/// returns (id, grid x, grid y) so a later click by id lands exactly.
+pub fn live_view(s: &Settings) -> (String, Vec<(u32, f64, f64)>) {
+    let ob = observe_fast_settings(s);
+    let (sw, shh) = (ob.screen.0.max(1) as f64, ob.screen.1.max(1) as f64);
+    let title = ob.win.as_ref().map(|w| w.title.clone()).unwrap_or_else(|| "(desktop)".into());
+    let others: Vec<String> = wm::others().iter().filter(|w| w.title != title).take(12).map(|w| plan::clip(&w.title, 50)).collect();
+    let mut out = format!("Active window: {}\nOther windows: {}\n", plan::clip(&title, 90), if others.is_empty() { "none".into() } else { others.join(" | ") });
+    let mut ids = vec![];
+    let mut lines = vec![];
+    for e in ob.elems.iter().filter(|e| !e.name.trim().is_empty() || !e.value.trim().is_empty()).take(90) {
+        let (cx, cy) = e.center();
+        let (gx, gy) = ((cx as f64 * 1000.0 / sw).round(), (cy as f64 * 1000.0 / shh).round());
+        ids.push((e.id, gx, gy));
+        let val = if e.value.trim().is_empty() { String::new() } else { format!(" = \"{}\"", plan::clip(e.value.trim(), 60)) };
+        lines.push(format!("#{} {} \"{}\"{}{} @{},{}", e.id, e.role, plan::clip(e.name.trim(), 60), val, if e.focused { " (focused)" } else { "" }, gx, gy));
+    }
+    if lines.is_empty() {
+        out.push_str("This window lists no elements (canvas or web app): use the video and click by label or x/y on the 0-1000 grid.");
+    } else {
+        out.push_str("Elements (click by id):\n");
+        out.push_str(&lines.join("\n"));
+    }
+    (out, ids)
+}
+
 pub fn screen_summary_for_live(s: &Settings) -> String {
     let ob = observe_fast_settings(s);
     obs_text(&ob)
