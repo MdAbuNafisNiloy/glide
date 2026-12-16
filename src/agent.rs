@@ -42,10 +42,12 @@ pub enum Ev {
     Error(String),
     /// Toggle optional spoken replies on/off from a command
     AudioToggle(bool),
+    /// Start or stop Gemini Live trial session from a command
+    LiveToggle(bool),
 }
 
 /// Persistent, live-stylable on-screen reply card that Glide & the user can
-/// resize, recolor, bold, pin, rewrite, copy, or dismiss at any time.
+/// resize, recolor, bold, underline, pin, rewrite, copy, or dismiss at any time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplyState {
     pub visible: bool,
@@ -56,6 +58,7 @@ pub struct ReplyState {
     pub bg: Option<[u8; 3]>,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
     pub mono: bool,
     pub pinned: bool,
     pub rev: u64,
@@ -72,6 +75,7 @@ impl Default for ReplyState {
             bg: None,
             bold: false,
             italic: false,
+            underline: false,
             mono: false,
             pinned: false,
             rev: 0,
@@ -115,6 +119,7 @@ impl ReplyState {
             self.bg = None;
             self.bold = false;
             self.italic = false;
+            self.underline = false;
             self.mono = false;
             self.visible = !self.text.is_empty();
             return;
@@ -135,6 +140,9 @@ impl ReplyState {
         }
         if let Some(it) = p.italic {
             self.italic = it;
+        }
+        if let Some(u) = p.underline {
+            self.underline = u;
         }
         if let Some(m) = p.mono {
             self.mono = m;
@@ -261,18 +269,19 @@ struct Obs {
 const SYSTEM: &str = r##"You are Glide, a super-fast computer-use assistant on {OS}. Reply with ONE JSON object only, no markdown or tool calls:
 {"say":"<under 14 words, or null>","plan":[<actions>],"done":<true ONLY when the ENTIRE task is finished>,"ask":"<only if you must ask the user>"}
 Actions (coords use the element/image space; numbered tags [id] in screenshots match element ids):
-{"do":"click","id":12}  {"do":"click","target":"Compose button"}  {"do":"click","x":300,"y":200}  (+"n":2 double, "button":"right")
-{"do":"type","text":"hi","enter":true}  {"do":"key","keys":"ctrl+l"}  {"do":"scroll","dy":5}  {"do":"drag","x":1,"y":2,"x2":3,"y2":4}
+{"do":"click","id":12}  {"do":"click","target":"Compose button"}  {"do":"click","x":300,"y":200}  (+"n":2 double, "button":"right", "repeat":5, "interval_ms":80)
+{"do":"type","text":"hi","enter":true}  {"do":"key","keys":"ctrl+l"}  {"do":"key","keys":"left,up,right,down","repeat":6,"interval_ms":40}  {"do":"scroll","dy":5,"repeat":3}  {"do":"drag","x":1,"y":2,"x2":3,"y2":4}
 {"do":"stroke","points":[[x1,y1],[x2,y2],[x3,y3]]}  (fast continuous drawing curve/polygon!)
 {"do":"open","app":"firefox"}  {"do":"open","url":"https://..."}  {"do":"open","path":"~/Downloads"}  {"do":"focus","window":"title"}
 {"do":"window","op":"minimize|maximize|snap_left|snap_right|close","window":"optional"}
 {"do":"read"}  {"do":"clipboard","op":"read|write","text":"..."}  {"do":"shell","cmd":"..."}
 {"do":"remember","fact":"..."}  {"do":"remind","in_secs":300,"text":"..."}  {"do":"watch","window":"title","expect":"done","say":"Finished!"}
-{"do":"output","text":"...","title":"...","size":22,"color":"#22d3ee","bg":"#14182e","bold":true,"italic":false,"mono":false,"pin":true,"op":"show|append|hide|reset"}
+{"do":"wait_visual","expect":"stage shot on screen","ms":12000,"interval_ms":400,"then_key":"space"}  (watch video/screen until visual cue appears, then optionally press key!)
+{"do":"output","text":"...","title":"...","size":22,"color":"#22d3ee","bg":"#14182e","bold":true,"italic":false,"underline":false,"mono":false,"pin":true,"op":"show|append|clear|hide|reset"}
 {"do":"note","text":"Click here","x":1,"y":2}  {"do":"wait","ms":300}  {"do":"look"}
 Put "expect":"<what should be visible>" ONLY on app/page transitions (like open or submit), NOT between burst clicks/drags/strokes.
 Add "risky":"<why>" only for paying, buying, deleting or sending a message.
-Rules: Plan up to 40 burst steps in one reply! Use "output" to display/reformat/resize/recolor your own on-screen reply card whenever the user asks to style or modify your reply. For drawing tasks, open the drawing app first (done:false), then on the next turn draw the WHOLE picture in one burst using multiple "stroke" actions. Never set done:true until EVERY part of the user's request is actually complete. Prefer read/clipboard/open/URLs/shortcuts/window over menus. Never type passwords or touch lock screens."##;
+Rules: Plan up to 50 burst steps in one reply (use comma-separated keys or "repeat" for 300+ actions/min in games like 2048 or scrubbing)! Use "output" to display/reformat/resize/recolor/underline/clear your own on-screen reply card or scoreboard. Use "wait_visual" to pause a video or wait for a visual event. For drawing tasks, open the drawing app first (done:false), then on the next turn draw the WHOLE picture in one burst using multiple "stroke" actions. Never set done:true until EVERY part of the user's request is actually complete. Prefer read/clipboard/open/URLs/shortcuts/window over menus. Never type passwords or touch lock screens."##;
 
 pub fn system_prompt(s: &Settings) -> String {
     let os = if cfg!(windows) { "Windows" } else { "Linux" };
@@ -812,6 +821,10 @@ fn do_local(cx: &mut Ctx, l: &Local) -> Result<LocalOut> {
             cx.emit(Ev::AudioToggle(*on));
             Ok(LocalOut::Done(l.describe()))
         }
+        Local::SetLive(on) => {
+            cx.emit(Ev::LiveToggle(*on));
+            Ok(LocalOut::Done(l.describe()))
+        }
         Local::Stop => Ok(LocalOut::Done("Stopped".into())),
     }
 }
@@ -919,13 +932,25 @@ fn attach_frame(cx: &Ctx, o: &mut Obs) {
     o.frame = f;
 }
 
+fn wall_clock_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02} UTC")
+}
+
 fn obs_text(o: &Obs) -> String {
     let mut t = format!(
-        "Screen {}x{} shown in a {}x{} coordinate space.\n",
+        "Screen {}x{} shown in a {}x{} coordinate space. Clock: {}.\n",
         o.screen.0,
         o.screen.1,
         (o.screen.0 as f64 * o.scale).round(),
-        (o.screen.1 as f64 * o.scale).round()
+        (o.screen.1 as f64 * o.scale).round(),
+        wall_clock_hms()
     );
     if let Some((ox, oy, cs)) = o.crop {
         t.push_str(&format!("Note: Screenshot is a zoomed crop starting at full-screen ({ox},{oy}) with scale {cs:.3}; coordinates inside it are relative to the crop.\n"));
@@ -1759,7 +1784,35 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
     }
 
     if cx.s.confirm_risky {
-        if let Some(why) = crate::safety::needs_ok(a, label.as_deref(), &window_title, *typed_before, &cx.s) {
+        let mut risky_why = crate::safety::needs_ok(a, label.as_deref(), &window_title, *typed_before, &cx.s);
+        // Two-stage safety stack:
+        // - If Stage 1 flagged a borderline send/submit action, verify with Stage 2 Decision API.
+        // - If Stage 1 saw NO label on a raw coordinate click in a sensitive app (Gmail/Checkout),
+        //   run Stage 2 visual check on a small crop around (x,y) so unlabelled Send/Pay buttons are caught.
+        let mut stage2_crop_img: Option<ImageData> = None;
+        if let Some((x, y)) = point {
+            if cx.s.two_stage_safety && decision::enabled(&cx.s) && (risky_why.is_some() || (a.kind == "click" && label.is_none() && crate::safety::is_sensitive_window(&window_title))) {
+                if let Some(f) = o.frame.as_ref() {
+                    let bx = (x - 110).max(0) as u32;
+                    let by = (y - 60).max(0) as u32;
+                    let bw = 220u32.min(f.w.saturating_sub(bx));
+                    let bh = 120u32.min(f.h.saturating_sub(by));
+                    if bw >= 16 && bh >= 16 {
+                        stage2_crop_img = screen::encode_region(f, bx, by, bw, bh, 320, 60).ok().map(|(im, _)| im);
+                    }
+                }
+            }
+        }
+        if let Some(ref why) = risky_why {
+            if !crate::safety::stage2_confirm_needed(&cx.s, why, &desc, &window_title, stage2_crop_img.as_ref()) {
+                risky_why = None;
+            }
+        } else if a.kind == "click" && label.is_none() {
+            if let (Some((x, y)), Some(img)) = (point, stage2_crop_img.as_ref()) {
+                risky_why = crate::safety::stage2_unlabelled_click_risk(&cx.s, &window_title, x, y, img);
+            }
+        }
+        if let Some(why) = risky_why {
             if let Some((x, y)) = point {
                 set_cursor(cx, x, y);
             }
@@ -1788,10 +1841,20 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             if a.kind == "move" {
                 cx.input.move_to(x, y)?;
             } else {
-                let plain = a.n.unwrap_or(1) == 1 && a.button.as_deref().unwrap_or("left") == "left";
+                let reps = a.repeat.unwrap_or(1).clamp(1, 60);
+                let gap = a.interval_ms.unwrap_or(if cx.s.action_speed == crate::config::ActionSpeed::Fastest { 25 } else { 55 }).min(2000);
+                let plain = a.n.unwrap_or(1) == 1 && a.button.as_deref().unwrap_or("left") == "left" && reps == 1;
                 let done = !cx.s.real_mouse && plain && elem.as_ref().map(|e| a11y::activate(e)).unwrap_or(false);
                 if !done {
-                    cx.input.click(x, y, a.button.as_deref().unwrap_or("left"), a.n.unwrap_or(1))?;
+                    for i in 0..reps {
+                        if cx.stopped() {
+                            break;
+                        }
+                        if i > 0 && gap > 0 {
+                            std::thread::sleep(Duration::from_millis(gap));
+                        }
+                        cx.input.click(x, y, a.button.as_deref().unwrap_or("left"), a.n.unwrap_or(1))?;
+                    }
                 }
             }
             *stale = true;
@@ -1819,7 +1882,18 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             a11y::invalidate();
         }
         "key" => {
-            cx.input.keys(a.keys.as_deref().unwrap_or(""))?;
+            let reps = a.repeat.unwrap_or(1).clamp(1, 60);
+            let gap = a.interval_ms.unwrap_or(if cx.s.action_speed == crate::config::ActionSpeed::Fastest { 20 } else { 45 }).min(2000);
+            let combo = a.keys.as_deref().unwrap_or("");
+            for i in 0..reps {
+                if cx.stopped() {
+                    break;
+                }
+                if i > 0 && gap > 0 {
+                    std::thread::sleep(Duration::from_millis(gap));
+                }
+                cx.input.keys(combo)?;
+            }
             *stale = true;
             a11y::invalidate();
         }
@@ -1827,7 +1901,17 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             if let Some((x, y)) = point {
                 cx.input.move_to(x, y)?;
             }
-            cx.input.scroll(a.dy.unwrap_or(3), a.dx.unwrap_or(0))?;
+            let reps = a.repeat.unwrap_or(1).clamp(1, 40);
+            let gap = a.interval_ms.unwrap_or(30).min(1000);
+            for i in 0..reps {
+                if cx.stopped() {
+                    break;
+                }
+                if i > 0 && gap > 0 {
+                    std::thread::sleep(Duration::from_millis(gap));
+                }
+                cx.input.scroll(a.dy.unwrap_or(3), a.dx.unwrap_or(0))?;
+            }
             *stale = true;
             a11y::invalidate();
         }
@@ -1951,6 +2035,49 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             result = "watcher started".into();
             needs_settle = false;
         }
+        "wait_visual" => {
+            let expect = a.expect.as_deref().or(a.text.as_deref()).unwrap_or("visual change");
+            let timeout = Duration::from_millis(a.ms.unwrap_or(12_000).clamp(1000, 30_000));
+            let poll = Duration::from_millis(a.interval_ms.unwrap_or(400).clamp(200, 2000));
+            let t0 = Instant::now();
+            let mut prev_tiles: Option<Tiles> = None;
+            let mut matched = false;
+            while t0.elapsed() < timeout && !cx.stopped() {
+                if let Ok(f) = screen::capture() {
+                    let cur_tiles = screen::tiles(&f);
+                    let changed = prev_tiles.as_ref().map(|p| screen::diff(p, &cur_tiles).is_some()).unwrap_or(true);
+                    prev_tiles = Some(cur_tiles);
+                    if changed && decision::enabled(&cx.s) && decision::sees_images(&cx.s) {
+                        if let Ok((img, _)) = screen::encode(&f, 768, 55) {
+                            let q = Q::yes("seen", format!("The screen right now clearly shows: {expect}"));
+                            if let Ok(ans) = decision::decide(&cx.s, &format!("Watching screen for: {expect}"), Some(&img), &[q]) {
+                                if ans[0].yes >= 0.68 {
+                                    matched = true;
+                                    if let Some(k) = a.then_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                                        let _ = cx.input.keys(k);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    } else if changed && !decision::enabled(&cx.s) && t0.elapsed() > poll {
+                        matched = true;
+                        if let Some(k) = a.then_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                            let _ = cx.input.keys(k);
+                        }
+                        break;
+                    }
+                }
+                std::thread::sleep(poll);
+            }
+            result = if matched {
+                format!("detected \"{}\" in {:.1}s", plan::clip(expect, 40), t0.elapsed().as_secs_f32())
+            } else {
+                format!("timed out waiting for \"{}\"", plan::clip(expect, 40))
+            };
+            *stale = true;
+            needs_settle = false;
+        }
         "output" => {
             let op = a.op.as_deref().unwrap_or("show").to_lowercase();
             let mut rep = cx.sh.reply.lock().unwrap();
@@ -1968,6 +2095,7 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
                     rep.bg = None;
                     rep.bold = false;
                     rep.italic = false;
+                    rep.underline = false;
                     rep.mono = false;
                 }
                 "bigger" => rep.font_size = (rep.font_size + 4.0).clamp(11.0, 42.0),
@@ -2005,6 +2133,9 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
             }
             if let Some(it) = a.italic {
                 rep.italic = it;
+            }
+            if let Some(u) = a.underline {
+                rep.underline = u;
             }
             if let Some(m) = a.mono {
                 rep.mono = m;
@@ -2146,4 +2277,47 @@ fn run_shell(cmd: &str) -> Result<String> {
         Ok(Err(e)) => Err(e.into()),
         Err(_) => Err(anyhow!("command still running after 30 s; left it running")),
     }
+}
+
+/// Fast screen + active window + top accessibility summary for Gemini Live tool calls.
+pub fn screen_summary_for_live(s: &Settings) -> String {
+    let ob = observe_fast_settings(s);
+    obs_text(&ob)
+}
+
+/// Execute a burst of 1..25 actions directly from a Gemini Live tool call (`act_burst`),
+/// reusing Glide's Input, Overlay, and Two-Stage Safety stack at full speed.
+pub fn run_burst_actions(
+    s: &Settings,
+    sh: &Arc<Shared>,
+    tx: &Sender<Ev>,
+    notify: &Notify,
+    actions: &[Action],
+) -> Result<String> {
+    let input = Input::new(s.action_speed)?;
+    let mut cx = Ctx {
+        s: s.clone(),
+        sh: sh.clone(),
+        tx: tx.clone(),
+        notify: notify.clone(),
+        input,
+    };
+    let mut obs = observe_fast(&cx);
+    let mut stale = false;
+    let mut typed_before = false;
+    let mut log = vec![];
+    for a in actions.iter().take(25) {
+        if cx.stopped() {
+            log.push("stopped by user".into());
+            break;
+        }
+        match exec(&mut cx, a, &mut obs, &mut stale, &mut typed_before, "live burst", &mut log)? {
+            Flow::Next => {}
+            Flow::Replan(why) => {
+                log.push(why);
+                break;
+            }
+        }
+    }
+    Ok(if log.is_empty() { "done".into() } else { log.join("; ") })
 }

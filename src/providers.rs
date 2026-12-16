@@ -39,12 +39,12 @@ pub fn presets() -> Vec<Provider> {
     oa.models = vec!["gpt-6-luna".into()];
     v.push(oa);
     v.push(p("anthropic", "Anthropic", Wire::Anthropic, "https://api.anthropic.com", &[]));
-    let mut g = p("gemini", "Google Gemini", Wire::Gemini, "https://generativelanguage.googleapis.com/v1beta", &["gemini-decision-1"]);
+    let mut g = p("gemini", "Google Gemini", Wire::Gemini, "https://generativelanguage.googleapis.com/v1beta", &["gemini-decision-1", "gemini-4-live", "gemini-3.8-live"]);
     g.decisions_url = "https://generativelanguage.googleapis.com/v1beta/decisions".into();
     v.push(g);
     v.push(p("openrouter", "OpenRouter", Wire::OpenAi, "https://openrouter.ai/api/v1", &["meta/muse-ember"]));
     v.push(p("groq", "Groq", Wire::OpenAi, "https://api.groq.com/openai/v1", &[]));
-    v.push(p("deepseek", "DeepSeek", Wire::OpenAi, "https://api.deepseek.com/v1", &[]));
+    v.push(p("deepseek", "DeepSeek", Wire::OpenAi, "https://api.deepseek.com/v1", &["deepseek-chat", "deepseek-reasoner"]));
     v.push(p("mistral", "Mistral", Wire::OpenAi, "https://api.mistral.ai/v1", &[]));
     v.push(p("xai", "xAI", Wire::OpenAi, "https://api.x.ai/v1", &[]));
     v.push(p("together", "Together", Wire::OpenAi, "https://api.together.xyz/v1", &[]));

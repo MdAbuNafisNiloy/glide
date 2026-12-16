@@ -88,9 +88,19 @@ pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mono: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<bool>,
+    /// repeat count (1..=60) and interval_ms for rapid key/click/scroll bursts (300+ actions/min)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<u64>,
+    /// optional key to press immediately when wait_visual triggers (e.g. "space" to pause video)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then_key: Option<String>,
 }
 
 impl Action {
@@ -134,6 +144,7 @@ impl Action {
             "forget" => format!("forget \"{}\"", clip(self.fact.as_deref().or(self.text.as_deref()).unwrap_or(""), 40)),
             "remind" | "timer" => format!("remind in {}s: {}", self.in_secs.unwrap_or(60), clip(self.text.as_deref().unwrap_or("Timer"), 30)),
             "watch" => format!("watch \"{}\"", clip(self.expect.as_deref().or(self.window.as_deref()).unwrap_or("window"), 35)),
+            "wait_visual" => format!("wait for \"{}\"", clip(self.expect.as_deref().unwrap_or("visual change"), 38)),
             "output" => format!("update output {}", self.op.as_deref().unwrap_or("style")).trim().to_string(),
             other => format!("{other} {}", at()),
         }

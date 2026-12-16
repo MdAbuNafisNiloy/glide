@@ -94,6 +94,7 @@ pub enum ActionSpeed {
     Balanced,
     Fast,
     Turbo,
+    Fastest,
 }
 
 impl ActionSpeed {
@@ -103,6 +104,7 @@ impl ActionSpeed {
             ActionSpeed::Balanced => "Balanced",
             ActionSpeed::Fast => "Fast",
             ActionSpeed::Turbo => "Turbo (200+ steps/min)",
+            ActionSpeed::Fastest => "Fastest (300+ clicks/min)",
         }
     }
     /// (mouse glide ms, ms per typed char, settle ms after an action).
@@ -112,6 +114,7 @@ impl ActionSpeed {
             ActionSpeed::Balanced => (130, 2, 120),
             ActionSpeed::Fast => (45, 0, 20),
             ActionSpeed::Turbo => (10, 0, 0),
+            ActionSpeed::Fastest => (0, 0, 0),
         }
     }
 }
@@ -302,6 +305,21 @@ pub struct Settings {
     /// Show subtle 1-click Island quick-actions when useful text/errors are copied.
     pub proactive_clipboard: bool,
 
+    /// Two-stage safety: local fast probe -> Gemini Decision API confirmation check.
+    pub two_stage_safety: bool,
+    /// Trial real-time Gemini Live session (bidirectional voice + desktop video + live tool calls).
+    pub live_enabled: bool,
+    /// Provider for Gemini Live WebSocket (default "gemini", using your Google AI Studio key).
+    pub live_provider: String,
+    /// Live API model id (e.g. "gemini-4-live").
+    pub live_model: String,
+    /// Gemini Live native voice name (Puck, Charon, Kore, Fenrir, Aoede, Zephyr).
+    pub live_voice: String,
+    /// Stream change-gated desktop screenshots into the Live session.
+    pub live_screen_share: bool,
+    /// Max frames per second sent to Gemini Live when screen pixels change (0.5..=2.0).
+    pub live_video_fps: f32,
+
     pub prices: Vec<Price>,
     pub stream: bool,
     /// See-through "glass" panel (needs a compositor; turn off if it shows a black box).
@@ -364,6 +382,13 @@ impl Default for Settings {
             auto_learn_routines: true,
             proactive_enabled: true,
             proactive_clipboard: true,
+            two_stage_safety: true,
+            live_enabled: false,
+            live_provider: "gemini".into(),
+            live_model: "gemini-4-live".into(),
+            live_voice: "Puck".into(),
+            live_screen_share: true,
+            live_video_fps: 1.0,
             prices: vec![
                 Price { model: "gemini-decision-1".into(), input: 0.10, output: 0.0, cached: 0.0 },
             ],
@@ -378,7 +403,7 @@ impl Default for Settings {
 pub const DEFAULT_VOICE_STYLE: &str = "A calm, quick, confident AI assistant with a dry wit. Crisp diction, brisk pace, warm but never chatty.";
 
 /// Bumped when a release changes defaults that existing settings files should pick up.
-pub const SETTINGS_VERSION: u32 = 4;
+pub const SETTINGS_VERSION: u32 = 5;
 
 pub fn config_dir() -> PathBuf {
     if let Ok(p) = std::env::var("GLIDE_HOME") {
@@ -462,7 +487,7 @@ impl Settings {
                 s.follow_up_secs = 12;
             }
         }
-        if s.settings_version < SETTINGS_VERSION {
+        if s.settings_version < 4 {
             // Glide 0.6.1: Turbo burst speed + higher max_tokens so reasoning models never truncate empty.
             if s.max_tokens < 1600 {
                 s.max_tokens = 1800;
@@ -475,6 +500,31 @@ impl Settings {
             }
             if s.whisper_model == "ggml-base.en.bin" {
                 s.whisper_model = "ggml-tiny.en-q5_1.bin".into();
+            }
+        }
+        if s.settings_version < SETTINGS_VERSION {
+            // Glide 0.7.0: Skydive engine + Gemini Live trial defaults.
+            if s.live_provider.is_empty() {
+                s.live_provider = "gemini".into();
+            }
+            if s.live_model.is_empty() {
+                s.live_model = "gemini-4-live".into();
+            }
+            if s.live_voice.is_empty() {
+                s.live_voice = "Puck".into();
+            }
+            if s.live_video_fps <= 0.0 {
+                s.live_video_fps = 1.0;
+            }
+            s.two_stage_safety = true;
+            s.live_screen_share = true;
+            // Ensure Gemini provider lists gemini-4-live for quick picking
+            if let Some(gp) = s.providers.iter_mut().find(|p| p.id == "gemini") {
+                for m in ["gemini-4-live", "gemini-3.8-live"] {
+                    if !gp.models.iter().any(|x| x == m) {
+                        gp.models.push(m.into());
+                    }
+                }
             }
             s.settings_version = SETTINGS_VERSION;
             let _ = s.save();

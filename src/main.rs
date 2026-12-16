@@ -11,6 +11,7 @@ mod decision;
 mod guide;
 mod input;
 mod keys;
+mod live;
 mod local;
 mod lock;
 mod log;
@@ -254,6 +255,7 @@ fn run_cli(task: &str) -> Result<()> {
                 agent::Ev::Say(s) => println!("[{:>5.1}s] Glide: {s}", t0.elapsed().as_secs_f32()),
                 agent::Ev::Ask(s) => println!("[{:>5.1}s] Glide asks: {s}", t0.elapsed().as_secs_f32()),
                 agent::Ev::AudioToggle(on) => eprintln!("[{:>5.1}s] audio replies: {}", t0.elapsed().as_secs_f32(), if on { "on" } else { "off" }),
+                agent::Ev::LiveToggle(on) => eprintln!("[{:>5.1}s] live mode: {}", t0.elapsed().as_secs_f32(), if on { "on" } else { "off" }),
                 agent::Ev::Done(s) => {
                     println!("[{:>5.1}s] done: {s}", t0.elapsed().as_secs_f32());
                     break;

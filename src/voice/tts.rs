@@ -494,14 +494,14 @@ impl Engine for Piper {
 /// Plays a queue of mono i16 samples at `rate` on the default output device.
 /// Automatically recovers if Linux ALSA hits a buffer underrun, and mixes in
 /// earcon chimes on the exact same stream.
-struct Player {
-    queue: Arc<Mutex<VecDeque<i16>>>,
-    armed: Arc<AtomicBool>,
+pub struct Player {
+    pub(crate) queue: Arc<Mutex<VecDeque<i16>>>,
+    pub(crate) armed: Arc<AtomicBool>,
     _keep: std::sync::mpsc::Sender<()>,
 }
 
 impl Player {
-    fn new(rate: u32, speaking: Arc<AtomicBool>) -> Result<Player> {
+    pub fn new(rate: u32, speaking: Arc<AtomicBool>) -> Result<Player> {
         let queue = Arc::new(Mutex::new(VecDeque::<i16>::new()));
         let chimes = Arc::new(Mutex::new(VecDeque::<i16>::new()));
         *CHIME_Q.lock().unwrap() = Some(chimes.clone());
@@ -545,6 +545,25 @@ impl Player {
         });
         ok_rx.recv().map_err(|_| anyhow!("audio thread died"))??;
         Ok(Player { queue, armed, _keep: keep_tx })
+    }
+
+    pub fn push_i16(&self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut q = self.queue.lock().unwrap();
+        // Bound latency to ~8 seconds so audio never falls hopelessly behind
+        if q.len() > 24_000 * 8 {
+            let drop_n = q.len() - 24_000 * 4;
+            q.drain(..drop_n);
+        }
+        q.extend(samples.iter().copied());
+        self.armed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        self.queue.lock().unwrap().clear();
+        self.armed.store(false, Ordering::Relaxed);
     }
 }
 

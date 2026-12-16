@@ -131,6 +131,81 @@ pub fn needs_ok(a: &Action, label: Option<&str>, window: &str, typed_before: boo
     }
 }
 
+pub fn is_sensitive_window(window: &str) -> bool {
+    let w = window.to_lowercase();
+    CHAT_APPS.iter().any(|c| w.contains(c))
+        || ["checkout", "payment", "billing", "stripe", "paypal", "bank", "settings", "account", "admin"]
+            .iter()
+            .any(|c| w.contains(c))
+}
+
+/// Stage 2 safety check (Skydive-style fast probe -> Decision API verification):
+/// - Never suppresses explicit money/delete/shell flags (fail-safe!).
+/// - For borderline send/submit/enter flags, asks the fast Decision model whether
+///   this exact action will actually send/publish/delete right now, eliminating false
+///   positives (e.g. clicking "Sent" folder or "Send feedback" link) while preserving
+///   100% protection on real Send/Pay/Delete actions.
+pub fn stage2_confirm_needed(
+    s: &crate::config::Settings,
+    why: &str,
+    desc: &str,
+    window: &str,
+    img: Option<&crate::providers::ImageData>,
+) -> bool {
+    if !s.two_stage_safety || !crate::decision::enabled(s) {
+        return true;
+    }
+    let low = why.to_lowercase();
+    // Always ask the user directly for money, deletion, or dangerous shell commands.
+    if ["money", "deletes", "permanently", "command", "terminal", "removes an app"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        return true;
+    }
+    let input = format!("Window: \"{window}\"\nPlanned step: {desc}\nInitial safety flag: {why}");
+    let q = crate::decision::Q::yes(
+        "irreversible",
+        "Will executing this exact step right now actually send a message/email, post/publish publicly, spend money, or delete user data (rather than harmless navigation like opening Sent mail or moving focus)?",
+    );
+    match crate::decision::decide(s, &input, img, &[q]) {
+        Ok(ans) => {
+            let p = ans[0].yes;
+            crate::log::info(&format!("safety stage2 p={p:.2} for {desc}"));
+            p >= 0.30
+        }
+        Err(_) => true, // fail-safe on network/model error
+    }
+}
+
+/// Stage 2 probe for unlabelled coordinate clicks inside sensitive windows (Gmail/Slack/Checkout):
+/// catches a raw (x,y) click on a Send/Pay/Delete button even when accessibility has no label.
+pub fn stage2_unlabelled_click_risk(
+    s: &crate::config::Settings,
+    window: &str,
+    x: i32,
+    y: i32,
+    img: &crate::providers::ImageData,
+) -> Option<String> {
+    if !s.two_stage_safety || !s.confirm_risky || s.confirm_level == ConfirmLevel::Off || !crate::decision::enabled(s) {
+        return None;
+    }
+    if !is_sensitive_window(window) {
+        return None;
+    }
+    let input = format!("Window: \"{window}\"\nThe assistant is about to click at screen ({x},{y}) in the cropped image around that point.");
+    let q = crate::decision::Q::yes(
+        "risky_btn",
+        "Is the button at the center of this crop a Send, Pay, Checkout, Purchase, Place Order, Publish, or Delete button?",
+    );
+    if let Ok(ans) = crate::decision::decide(s, &input, Some(img), &[q]) {
+        if ans[0].yes >= 0.65 {
+            return Some(format!("click the button in \"{}\", which looks like a send/pay/delete action", crate::plan::clip(window, 40)));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

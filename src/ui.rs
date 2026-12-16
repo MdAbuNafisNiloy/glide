@@ -610,6 +610,10 @@ pub struct GlideApp {
     /// tracks whether the current task already wrote/styled the persistent Reply Card
     reply_rev_at_task_start: u64,
     reply_started_this_task: bool,
+    /// active trial Gemini Live multimodal session (voice + screen + live tools)
+    live: Option<crate::live::LiveSession>,
+    live_status: String,
+    live_reply_open: bool,
     ctx: egui::Context,
 }
 
@@ -709,6 +713,9 @@ impl GlideApp {
             mem_fact_buf: String::new(),
             reply_rev_at_task_start: 0,
             reply_started_this_task: false,
+            live: None,
+            live_status: String::new(),
+            live_reply_open: false,
             ctx: cc.egui_ctx.clone(),
             s,
         };
@@ -833,6 +840,41 @@ impl GlideApp {
             self.stop();
             self.lines.push(Line::You(text));
             return;
+        }
+        // When Gemini Live trial session is active, route normal messages straight into Live
+        // while keeping instant local audio/output/live toggles working at 0 ms!
+        if self.live.is_some() {
+            if let Some(loc) = crate::local::parse(&text) {
+                match loc {
+                    crate::local::Local::SetLive(on) => {
+                        self.set_live(on);
+                        return;
+                    }
+                    crate::local::Local::SetAudio(on) => {
+                        self.s.speak_replies = on;
+                        if let Some(lv) = &self.live {
+                            lv.audio_out.store(on, Ordering::Relaxed);
+                        }
+                        if !on {
+                            self.tts.stop();
+                        }
+                        let _ = self.s.save();
+                        self.notice = Some((if on { "Audio replies on".into() } else { "Audio replies muted".into() }, Instant::now()));
+                        return;
+                    }
+                    crate::local::Local::Output(patch) => {
+                        self.sh.reply.lock().unwrap().apply_patch(&patch);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(lv) = &self.live {
+                self.lines.push(Line::You(text.clone()));
+                self.remember(&text);
+                lv.send_text(text);
+                return;
+            }
         }
         self.lines.push(Line::You(text.clone()));
         if self.sh.busy.load(Ordering::SeqCst) {
@@ -985,6 +1027,54 @@ impl GlideApp {
         agent::spawn(s, self.sh.clone(), self.tx.clone(), notify_of(&self.ctx), text);
     }
 
+    fn set_live(&mut self, on: bool) {
+        if on {
+            if self.live.is_some() {
+                return;
+            }
+            // Pause local STT mic so only Gemini Live owns the cpal input stream
+            if self.mic_on {
+                self.set_mic(false);
+            }
+            self.tts.stop();
+            match crate::live::LiveSession::start(
+                self.s.clone(),
+                self.sh.clone(),
+                self.tx.clone(),
+                notify_of(&self.ctx),
+                self.s.speak_replies,
+            ) {
+                Ok(sess) => {
+                    self.live = Some(sess);
+                    self.live_status = "Live · Connecting…".into();
+                    self.live_reply_open = false;
+                    self.s.live_enabled = true;
+                    let _ = self.s.save();
+                    self.notice = Some((format!("Connecting {}…", self.s.live_model), Instant::now()));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.notice = Some((msg.clone(), Instant::now()));
+                    let mut rep = self.sh.reply.lock().unwrap();
+                    rep.title = "Gemini Live".into();
+                    rep.set_text(msg);
+                }
+            }
+        } else {
+            if let Some(sess) = self.live.take() {
+                sess.stop();
+            }
+            self.live_status.clear();
+            self.live_reply_open = false;
+            self.s.live_enabled = false;
+            let _ = self.s.save();
+            self.notice = Some(("Gemini Live stopped".into(), Instant::now()));
+            if self.s.voice_enabled && !self.mic_on && stt::ready_for(&self.s).is_ok() {
+                self.set_mic(true);
+            }
+        }
+    }
+
     fn stop(&mut self) {
         self.queue.clear();
         self.sh.stop.store(true, Ordering::SeqCst);
@@ -1085,11 +1175,17 @@ impl GlideApp {
                 }
                 Ev::AudioToggle(on) => {
                     self.s.speak_replies = on;
+                    if let Some(lv) = &self.live {
+                        lv.audio_out.store(on, Ordering::Relaxed);
+                    }
                     if !on {
                         self.tts.stop();
                     }
                     let _ = self.s.save();
                     self.notice = Some((if on { "Audio replies on".into() } else { "Audio replies muted".into() }, Instant::now()));
+                }
+                Ev::LiveToggle(on) => {
+                    self.set_live(on);
                 }
                 Ev::Done(m) if m == agent::IGNORED => {
                     // speech that wasn't for Glide: forget it quietly
@@ -1201,6 +1297,67 @@ impl GlideApp {
                     if !self.sh.busy.load(Ordering::Relaxed) {
                         self.proactive_sug = Some((sug, Instant::now()));
                     }
+                }
+            }
+        }
+        // Drain Gemini Live multimodal events
+        let mut live_evs = vec![];
+        if let Some(lv) = &self.live {
+            while let Ok(e) = lv.rx.try_recv() {
+                live_evs.push(e);
+            }
+        }
+        for lev in live_evs {
+            match lev {
+                crate::live::LiveEv::Connecting => self.live_status = "Live · Connecting…".into(),
+                crate::live::LiveEv::Connected { resumed } => {
+                    self.live_status = "Live".into();
+                    earcon::play(Earcon::Wake, self.s.earcons);
+                    self.notice = Some((
+                        if resumed {
+                            "Gemini Live resumed seamlessly".into()
+                        } else {
+                            format!("Gemini Live connected ({})", self.s.live_model)
+                        },
+                        Instant::now(),
+                    ));
+                }
+                crate::live::LiveEv::Reconnecting(m) => {
+                    self.live_status = "Live · Resuming…".into();
+                    self.notice = Some((m, Instant::now()));
+                }
+                crate::live::LiveEv::Heard(t) => {
+                    self.partial = t;
+                }
+                crate::live::LiveEv::AssistantDelta(delta) => {
+                    let mut rep = self.sh.reply.lock().unwrap();
+                    if !self.live_reply_open {
+                        rep.title = format!("Live · {}", self.s.live_model);
+                        rep.set_text(delta);
+                        self.live_reply_open = true;
+                    } else {
+                        rep.text.push_str(&delta);
+                        rep.visible = true;
+                        rep.rev += 1;
+                    }
+                }
+                crate::live::LiveEv::TurnComplete => {
+                    self.live_reply_open = false;
+                    self.partial.clear();
+                }
+                crate::live::LiveEv::Tool(name) => {
+                    self.live_status = format!("Live · {name}");
+                }
+                crate::live::LiveEv::Error(e) => {
+                    self.notice = Some((crate::plan::clip(&e, 70), Instant::now()));
+                    let mut rep = self.sh.reply.lock().unwrap();
+                    rep.title = "Gemini Live".into();
+                    rep.set_text(e);
+                }
+                crate::live::LiveEv::Disconnected => {
+                    self.live = None;
+                    self.live_status.clear();
+                    self.live_reply_open = false;
                 }
             }
         }
@@ -1351,6 +1508,20 @@ impl GlideApp {
         if let Some(q) = self.queue.front() {
             return Some((3, format!("Next: {}", crate::plan::clip(q, 50))));
         }
+        if let Some(lv) = &self.live {
+            let secs = lv.started_at.elapsed().as_secs();
+            let m = secs / 60;
+            let s = secs % 60;
+            let lbl = if lv.connected.load(Ordering::Relaxed) {
+                let tag = if lv.screen_share.load(Ordering::Relaxed) { "Live + Screen" } else { "Live Voice" };
+                format!("{tag} · {m:02}:{s:02}")
+            } else if !self.live_status.is_empty() {
+                self.live_status.clone()
+            } else {
+                "Live · Connecting…".into()
+            };
+            return Some((9, lbl));
+        }
         if self.mic_on {
             if self.s.voice_mode == VoiceMode::PushToTalk {
                 let held = PTT_HELD.load(Ordering::Relaxed);
@@ -1369,7 +1540,7 @@ impl GlideApp {
         let Some((kind, text)) = self.chip() else { return CLOUD.x };
         let font = egui::FontId::proportional(13.0);
         let w = ctx.fonts_mut(|f| f.layout_no_wrap(text, font, pal().text).size().x);
-        let extra = if kind == 0 || kind == 6 || kind == 7 { 26.0 } else { 0.0 };
+        let extra = if kind == 0 || kind == 6 || kind == 7 || kind == 9 { 26.0 } else { 0.0 };
         (w + 14.0 + 16.0 + extra + 14.0).clamp(96.0, 440.0)
     }
 
@@ -1428,6 +1599,11 @@ impl GlideApp {
                 p.line_segment([egui::pos2(ix, cy), egui::pos2(ix, cy - 3.0)], egui::Stroke::new(1.3, pal().accent));
                 p.line_segment([egui::pos2(ix, cy), egui::pos2(ix + 2.5, cy)], egui::Stroke::new(1.3, pal().accent));
             }
+            9 => {
+                let lv_live = self.live.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0);
+                let sp_live = self.live.as_ref().map(|l| l.speaking.load(Ordering::Relaxed)).unwrap_or(false);
+                paint_core(&p, egui::pos2(ix, cy), 6.0, t, lv_live, true, sp_live, false, false);
+            }
             _ => paint_core(&p, egui::pos2(ix, cy), 6.0, t, lv0, self.mic_on, false, false, false),
         }
         let col = match kind {
@@ -1455,14 +1631,18 @@ impl GlideApp {
                 self.proactive_sug = None;
             }
         }
-        // a small square that turns the mic off
-        if kind == 0 || kind == 6 {
+        // a small square that turns the mic (or Gemini Live) off
+        if kind == 0 || kind == 6 || kind == 9 {
             let br = egui::Rect::from_center_size(egui::pos2(r.right() - 17.0, cy), egui::vec2(22.0, 22.0));
             let resp = ui.interact(br, egui::Id::new("chip-mute"), egui::Sense::click());
             p.circle_filled(br.center(), 10.0, if resp.hovered() { Color32::from_white_alpha(40) } else { Color32::from_white_alpha(18) });
-            p.rect_filled(egui::Rect::from_center_size(br.center(), egui::vec2(7.0, 7.0)), 1.5, ISL_TEXT);
-            if resp.on_hover_text("Stop listening").clicked() {
-                self.set_mic(false);
+            p.rect_filled(egui::Rect::from_center_size(br.center(), egui::vec2(7.0, 7.0)), 1.5, if kind == 9 { RED } else { ISL_TEXT });
+            if resp.on_hover_text(if kind == 9 { "Stop Gemini Live" } else { "Stop listening" }).clicked() {
+                if kind == 9 {
+                    self.set_live(false);
+                } else {
+                    self.set_mic(false);
+                }
             }
         }
     }
@@ -1541,6 +1721,11 @@ impl GlideApp {
                 self.open_input();
                 ui.close();
             }
+            if ui.button(if self.live.is_some() { "Stop Gemini Live" } else { "Start Gemini Live (trial)" }).clicked() {
+                let on = self.live.is_none();
+                self.set_live(on);
+                ui.close();
+            }
             if ui.button("Activity").clicked() {
                 self.view = View::Chat;
                 ui.close();
@@ -1551,6 +1736,9 @@ impl GlideApp {
             }
             if ui.button(if self.s.speak_replies { "Mute audio replies" } else { "Turn audio replies on" }).clicked() {
                 self.s.speak_replies = !self.s.speak_replies;
+                if let Some(lv) = &self.live {
+                    lv.audio_out.store(self.s.speak_replies, Ordering::Relaxed);
+                }
                 if !self.s.speak_replies {
                     self.tts.stop();
                 }
@@ -1940,6 +2128,9 @@ impl GlideApp {
                         if rep.italic {
                             rt = rt.italics();
                         }
+                        if rep.underline {
+                            rt = rt.underline();
+                        }
                         if rep.mono {
                             rt = rt.monospace();
                         }
@@ -1972,6 +2163,9 @@ impl GlideApp {
                 }
                 if toggle_audio {
                     self.s.speak_replies = !self.s.speak_replies;
+                    if let Some(lv) = &self.live {
+                        lv.audio_out.store(self.s.speak_replies, Ordering::Relaxed);
+                    }
                     if !self.s.speak_replies {
                         self.tts.stop();
                     }
@@ -2499,14 +2693,62 @@ impl GlideApp {
             ui.label(RichText::new("Thinking models can take 30 seconds or more per reply otherwise. Glide turns this off by itself for providers that don't support it.").small().color(pal().muted));
         });
         card(ui, "Action speed", "How fast the pointer moves, clicks and draws.", |ui| {
-            ui.horizontal(|ui| {
-                for sp in [ActionSpeed::Deliberate, ActionSpeed::Balanced, ActionSpeed::Fast, ActionSpeed::Turbo] {
+            ui.horizontal_wrapped(|ui| {
+                for sp in [ActionSpeed::Deliberate, ActionSpeed::Balanced, ActionSpeed::Fast, ActionSpeed::Turbo, ActionSpeed::Fastest] {
                     let sel = self.s.action_speed == sp;
                     if ui.add(egui::Button::new(RichText::new(sp.label()).color(if sel { Color32::WHITE } else { pal().text })).fill(if sel { pal().accent } else { pal().surface2 })).clicked() {
                         self.s.action_speed = sp;
                     }
                 }
             });
+        });
+        card(ui, "Gemini Live (Trial · Real-Time Voice + Screen)", "Continuous bidirectional voice & screen streaming with live tool calls via Google AI Studio. Auto-resumes seamlessly before the 10-minute session limit.", |ui| {
+            let live_on = self.live.is_some();
+            ui.horizontal(|ui| {
+                let lbl = if live_on { "Stop Gemini Live" } else { "Start Gemini Live" };
+                let fill = if live_on { RED } else { pal().accent };
+                if ui.add(egui::Button::new(RichText::new(lbl).color(Color32::WHITE)).fill(fill)).clicked() {
+                    self.set_live(!live_on);
+                }
+                if live_on {
+                    ui.label(RichText::new(&self.live_status).color(pal().teal).strong());
+                } else {
+                    ui.label(RichText::new("Zero-retention: screen & mic stay in RAM only.").small().color(pal().muted));
+                }
+            });
+            ui.add_space(6.0);
+            egui::Grid::new("livecfg").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                ui.label("Live model");
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.s.live_model).desired_width(210.0));
+                    paste_menu(&r, &mut self.s.live_model);
+                    egui::ComboBox::from_id_salt("lmod-pick").selected_text("Presets").width(110.0).show_ui(ui, |ui| {
+                        for m in ["gemini-4-live", "gemini-3.8-live", "gemini-2.5-flash-native-audio-preview"] {
+                            ui.selectable_value(&mut self.s.live_model, m.to_string(), m);
+                        }
+                    });
+                });
+                ui.end_row();
+                ui.label("Live voice");
+                egui::ComboBox::from_id_salt("lvoice").selected_text(self.s.live_voice.clone()).width(210.0).show_ui(ui, |ui| {
+                    for (v, d) in GEMINI_VOICES {
+                        ui.selectable_value(&mut self.s.live_voice, v.to_string(), format!("{v} · {d}"));
+                    }
+                });
+                ui.end_row();
+                ui.label("Screen FPS");
+                ui.add(egui::Slider::new(&mut self.s.live_video_fps, 0.5..=2.0).suffix(" fps"));
+                ui.end_row();
+            });
+            if ui.checkbox(&mut self.s.live_screen_share, "Stream desktop frames to Live when screen pixels change").changed() {
+                if let Some(lv) = &self.live {
+                    lv.screen_share.store(self.s.live_screen_share, Ordering::Relaxed);
+                }
+            }
+            let has_gkey = self.ks.providers.get(&self.s.live_provider).map(|v| v.iter().any(|k| k.enabled && !k.key.trim().is_empty())).unwrap_or(false);
+            if !has_gkey {
+                ui.label(RichText::new("Add your free Google AI Studio key under API keys → Google Gemini to start Live mode.").small().color(WARN));
+            }
         });
         card(ui, "Custom instructions", "Glide follows these on every task.", |ui| {
             { let r = ui.add(egui::TextEdit::multiline(&mut self.s.custom_instructions).desired_rows(4).desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)).hint_text("e.g. Use Brave for browsing. Keep replies short.")); paste_menu(&r, &mut self.s.custom_instructions); }
@@ -2881,6 +3123,7 @@ impl GlideApp {
                 }
             });
         });
+        ui.checkbox(&mut self.s.two_stage_safety, "Two-stage safety: verify borderline or unlabelled sensitive clicks with the Decision model");
         ui.checkbox(&mut self.s.real_mouse, "Move my real mouse pointer to each click (you can watch it work)");
         ui.checkbox(&mut self.s.pause_on_user, "Pause while I click or type (moving the mouse never pauses it)");
         ui.checkbox(&mut self.s.autostart, "Start Glide when I sign in (it waits quietly at the top of the screen)");
@@ -3581,7 +3824,13 @@ impl eframe::App for GlideApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         }
         // mic level history for the voice bars
-        let lv = if self.mic_on { self.listener.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0) } else { 0.0 };
+        let lv = if let Some(l) = &self.live {
+            l.level.load(Ordering::Relaxed) as f32 / 1000.0
+        } else if self.mic_on {
+            self.listener.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         self.levels.push_back(lv);
         while self.levels.len() > 40 {
             self.levels.pop_front();
@@ -3729,8 +3978,8 @@ impl eframe::App for GlideApp {
         if form == Form::Chip || form == Form::Cloud {
             ctx.request_repaint_after(Duration::from_millis(if self.mic_on { 40 } else { 120 }));
         }
-        if self.sh.busy.load(Ordering::SeqCst) || self.mic_on || self.dl_running || self.tts.speaking.load(Ordering::Relaxed) || form == Form::Cloud {
-            ctx.request_repaint_after(Duration::from_millis(if form == Form::Cloud && !self.mic_on { 120 } else { 50 }));
+        if self.sh.busy.load(Ordering::SeqCst) || self.mic_on || self.live.is_some() || self.dl_running || self.tts.speaking.load(Ordering::Relaxed) || form == Form::Cloud {
+            ctx.request_repaint_after(Duration::from_millis(if form == Form::Cloud && !self.mic_on && self.live.is_none() { 120 } else { 50 }));
         }
     }
 
@@ -3792,6 +4041,7 @@ fn is_card_worthy_done(m: &str) -> bool {
     let trivial_exact = [
         "copied", "pasted", "copied output", "updated output", "hid output",
         "reset output style", "audio replies on", "audio replies off (text only)",
+        "starting gemini live session", "stopping gemini live session",
         "muted audio replies", "turned audio replies on",
         "muted", "unmuted", "screen locked", "stopped",
     ];

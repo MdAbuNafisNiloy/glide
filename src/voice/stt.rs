@@ -623,7 +623,7 @@ fn recognize_vosk(
     }
 }
 
-fn open_mic(atx: Sender<Vec<i16>>, muted: Arc<AtomicBool>, level: Arc<AtomicU32>) -> Result<cpal::Stream> {
+pub fn open_mic(atx: Sender<Vec<i16>>, muted: Arc<AtomicBool>, level: Arc<AtomicU32>) -> Result<cpal::Stream> {
     let host = cpal::default_host();
     let dev = host.default_input_device().ok_or_else(|| anyhow!("no microphone found"))?;
     let cfg = dev.default_input_config()?;

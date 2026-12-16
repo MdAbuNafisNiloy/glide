@@ -22,6 +22,7 @@ pub struct OutputPatch {
     pub bg: Option<[u8; 3]>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    pub underline: Option<bool>,
     pub mono: Option<bool>,
     pub pin: Option<bool>,
     pub hide: bool,
@@ -66,10 +67,12 @@ pub enum Local {
     SaveRoutine(String),
     /// Instant local catch-me-up briefing.
     Briefing,
-    /// Style/control Glide's own on-screen reply card (size, color, bold, pin, hide, copy).
+    /// Style/control Glide's own on-screen reply card (size, color, bold, underline, pin, hide, copy).
     Output(OutputPatch),
     /// Toggle optional spoken audio replies on or off.
     SetAudio(bool),
+    /// Start or stop Gemini Live trial session hands-free.
+    SetLive(bool),
     Stop,
 }
 
@@ -124,6 +127,7 @@ impl Local {
                 }
             }
             Local::SetAudio(on) => if *on { "Audio replies on".into() } else { "Audio replies off (text only)".into() },
+            Local::SetLive(on) => if *on { "Starting Gemini Live session".into() } else { "Stopping Gemini Live session".into() },
             Local::Stop => "Stopped".into(),
         }
     }
@@ -626,6 +630,12 @@ pub fn parse(utt: &str) -> Option<Local> {
     ) {
         return Some(Local::SetAudio(true));
     }
+    if matches!(t.as_str(), "start live" | "go live" | "live mode" | "start live mode" | "turn on live mode" | "connect live") {
+        return Some(Local::SetLive(true));
+    }
+    if matches!(t.as_str(), "stop live" | "end live" | "leave live" | "exit live mode" | "turn off live mode" | "disconnect live") {
+        return Some(Local::SetLive(false));
+    }
     // Instant local styling/control over Glide's on-screen reply card (0 ms, $0)
     if let Some(patch) = parse_output_style(&t) {
         return Some(Local::Output(patch));
@@ -981,6 +991,13 @@ fn parse_output_style(t: &str) -> Option<OutputPatch> {
     }
     if t.contains("italic") {
         p.italic = Some(true);
+        touched = true;
+    }
+    if t.contains("no underline") || t.contains("remove underline") {
+        p.underline = Some(false);
+        touched = true;
+    } else if t.contains("underline") {
+        p.underline = Some(true);
         touched = true;
     }
     if t.contains("mono") || t.contains("code font") {

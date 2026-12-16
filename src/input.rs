@@ -38,6 +38,12 @@ impl Input {
         let (glide_ms, _, _) = self.speed.timings();
         AGENT_X.store(x, Ordering::Relaxed);
         AGENT_Y.store(y, Ordering::Relaxed);
+        if self.speed == ActionSpeed::Fastest {
+            // Instant warp (0 ms sleep): enables 300-600+ clicks/min burst speed
+            mark();
+            self.e.move_mouse(x, y, Coordinate::Abs)?;
+            return Ok(());
+        }
         if self.speed == ActionSpeed::Turbo {
             let (sx, sy) = self.location();
             let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
@@ -77,7 +83,7 @@ impl Input {
     /// Move the real pointer to (x, y) so you can see where Glide acts, then click.
     pub fn click(&mut self, x: i32, y: i32, button: &str, n: u32) -> Result<()> {
         self.move_to(x, y)?;
-        if self.speed != ActionSpeed::Turbo {
+        if !matches!(self.speed, ActionSpeed::Turbo | ActionSpeed::Fastest) {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.click_here(button, n)
@@ -89,7 +95,11 @@ impl Input {
             "middle" => Button::Middle,
             _ => Button::Left,
         };
-        let gap = if self.speed == ActionSpeed::Turbo { 25 } else { 55 };
+        let gap = match self.speed {
+            ActionSpeed::Fastest => 12,
+            ActionSpeed::Turbo => 25,
+            _ => 55,
+        };
         for i in 0..n.clamp(1, 3) {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(gap));
@@ -114,10 +124,12 @@ impl Input {
         self.move_to(x0, y0)?;
         mark();
         self.e.button(Button::Left, Direction::Press)?;
-        let hold_ms = if self.speed == ActionSpeed::Turbo { 10 } else { 35 };
+        let (hold_ms, step_px, step_ms) = match self.speed {
+            ActionSpeed::Fastest => (4, 28.0, 1),
+            ActionSpeed::Turbo => (10, 18.0, 3),
+            _ => (35, 12.0, 6),
+        };
         std::thread::sleep(Duration::from_millis(hold_ms));
-        let step_px = if self.speed == ActionSpeed::Turbo { 18.0 } else { 12.0 };
-        let step_ms = if self.speed == ActionSpeed::Turbo { 3 } else { 6 };
         let mut cur = (x0, y0);
         for &(tx, ty) in &pts[1..] {
             let dist = (((tx - cur.0) as f64).powi(2) + ((ty - cur.1) as f64).powi(2)).sqrt();
@@ -206,7 +218,26 @@ impl Input {
     }
 
     /// "ctrl+shift+t", "enter", "alt+f4", "super", "volume_up"
+    /// Also supports comma-separated rapid sequences like "left,up,right,down" (e.g. for games like 2048).
     pub fn keys(&mut self, combo: &str) -> Result<()> {
+        if combo.contains(',') {
+            let gap = match self.speed {
+                ActionSpeed::Fastest => 18,
+                ActionSpeed::Turbo => 35,
+                _ => 75,
+            };
+            for (i, part) in combo.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).enumerate() {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(gap));
+                }
+                self.keys_one(part)?;
+            }
+            return Ok(());
+        }
+        self.keys_one(combo)
+    }
+
+    fn keys_one(&mut self, combo: &str) -> Result<()> {
         let parts: Vec<Key> = combo
             .split(['+', ' '])
             .filter(|p| !p.trim().is_empty())
