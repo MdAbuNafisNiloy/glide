@@ -1,0 +1,44 @@
+# What was and wasn't tested (0.3.0)
+
+Nuvra was built and tested on a Linux test machine (Xvfb, Openbox, picom
+compositor, GTK test form, AT-SPI) against a local mock AI server. No paid API
+was called and no other AI tool or model was used to build it.
+
+## Tested and working
+- Linux build and .deb; Windows exe cross-compiles.
+- The cloud and Listening chip, the task bar, the review card with its
+  picture of the button, the password pause card, the text box, the step
+  panel, the right-click menu, Settings, the theme picker and all four themes,
+  and the shrink back to the cloud after "Done" (see the screenshots folder).
+- Moving old Nuvra settings over to Nuvra on first start.
+- Full voice task with a scripted microphone and a silent test voice: one
+  spoken sentence became one task, which typed into a form and pressed OK.
+- Echo: everything Nuvra "said" was played back into the mic; none of it
+  became a task (muted while speaking, then dropped as its own voice).
+- Junk: one-word and low-confidence lines (them, but, nope, parameter,
+  watching, hello) were all ignored.
+- DeepSeek-style DSML replies were parsed and run, and no markup was shown or spoken.
+- Lock screen (a fake Cinnamon screensaver window) and a password prompt
+  ("Authenticate" dialog): Nuvra made no model calls and touched nothing
+  while they were up, said so once, and carried on after they closed.
+- Runaway guards: a model that keeps failing stops after 3 rounds; a model
+  that only chats stops after 2.
+- Asks before "Send"; saying "no" left it unsent.
+- Unit tests: safety rules, plan parsing (JSON, DSML and other tool formats),
+  lock and prompt detection, junk and echo filter, speech confidence.
+
+## Not tested (needs your PC)
+- A real microphone, speakers and the Vosk speech model. The model download
+  site is blocked on the build machine, so live speech recognition was not run.
+- Real AI providers and keys (Meta, OpenCode Go, DeepSeek, Gemini, OpenAI and
+  others). Only the mock server was used.
+- Running on real Windows: the exe, glass transparency, the pointer, UI
+  Automation, the Windows voice and lock-screen detection have never been
+  started on Windows.
+- Cinnamon's own screensaver over D-Bus (the test used a look-alike window).
+- Wayland sessions (Mint uses X11 by default, which is what was tested).
+- Chrome/Chromium page reading: Chromium needs --force-renderer-accessibility
+  to expose buttons; Firefox exposes them by default.
+- Dragging the cloud with a real mouse, the global Ctrl+Space hotkey and "your mouse takes over" pausing on a real desktop.
+- The "guide me" overlay from the design concepts (arrows and notes drawn on
+  your screen) was not built in this version.

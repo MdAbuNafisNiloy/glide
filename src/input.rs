@@ -1,0 +1,223 @@
+//! Mouse and keyboard control with adjustable speed. Every synthetic event is
+//! time-stamped so the watcher can tell Nuvra's input from the user's.
+
+use crate::config::ActionSpeed;
+use anyhow::{anyhow, Result};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::Duration;
+
+pub static LAST_INJECT_MS: AtomicU64 = AtomicU64::new(0);
+pub static AGENT_X: AtomicI32 = AtomicI32::new(-1);
+pub static AGENT_Y: AtomicI32 = AtomicI32::new(-1);
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn mark() {
+    LAST_INJECT_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+pub struct Input {
+    e: Enigo,
+    pub speed: ActionSpeed,
+}
+
+impl Input {
+    pub fn new(speed: ActionSpeed) -> Result<Input> {
+        let e = Enigo::new(&Settings::default()).map_err(|e| anyhow!("can't control mouse/keyboard: {e}"))?;
+        Ok(Input { e, speed })
+    }
+
+    pub fn location(&self) -> (i32, i32) {
+        self.e.location().unwrap_or((0, 0))
+    }
+
+    pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        let (glide_ms, _, _) = self.speed.timings();
+        AGENT_X.store(x, Ordering::Relaxed);
+        AGENT_Y.store(y, Ordering::Relaxed);
+        if glide_ms > 0 {
+            let (sx, sy) = self.location();
+            let steps = (glide_ms / 12).max(2);
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let t = t * t * (3.0 - 2.0 * t); // ease in-out
+                let nx = sx as f64 + (x - sx) as f64 * t;
+                let ny = sy as f64 + (y - sy) as f64 * t;
+                mark();
+                self.e.move_mouse(nx.round() as i32, ny.round() as i32, Coordinate::Abs)?;
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+        mark();
+        self.e.move_mouse(x, y, Coordinate::Abs)?;
+        Ok(())
+    }
+
+    /// Click at (x, y) without taking the user's pointer away: Nuvra's own
+    /// pointer shows where it acts, the real one jumps there for the click
+    /// and comes straight back.
+    pub fn click(&mut self, x: i32, y: i32, button: &str, n: u32) -> Result<()> {
+        let back = self.location();
+        AGENT_X.store(x, Ordering::Relaxed);
+        AGENT_Y.store(y, Ordering::Relaxed);
+        mark();
+        self.e.move_mouse(x, y, Coordinate::Abs)?;
+        std::thread::sleep(Duration::from_millis(8));
+        let r = self.click_here(button, n);
+        std::thread::sleep(Duration::from_millis(15));
+        mark();
+        let _ = self.e.move_mouse(back.0, back.1, Coordinate::Abs);
+        mark();
+        r
+    }
+
+    fn click_here(&mut self, button: &str, n: u32) -> Result<()> {
+        let b = match button {
+            "right" => Button::Right,
+            "middle" => Button::Middle,
+            _ => Button::Left,
+        };
+        for i in 0..n.clamp(1, 3) {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            mark();
+            self.e.button(b, Direction::Click)?;
+        }
+        mark();
+        Ok(())
+    }
+
+    pub fn drag(&mut self, x: i32, y: i32, x2: i32, y2: i32) -> Result<()> {
+        self.move_to(x, y)?;
+        mark();
+        self.e.button(Button::Left, Direction::Press)?;
+        std::thread::sleep(Duration::from_millis(80));
+        let saved = self.speed;
+        if self.speed == ActionSpeed::Fast {
+            self.speed = ActionSpeed::Balanced; // apps need to see motion for a drag
+        }
+        let r = self.move_to(x2, y2);
+        self.speed = saved;
+        r?;
+        std::thread::sleep(Duration::from_millis(60));
+        mark();
+        self.e.button(Button::Left, Direction::Release)?;
+        Ok(())
+    }
+
+    pub fn type_text(&mut self, text: &str) -> Result<()> {
+        let (_, per_char, _) = self.speed.timings();
+        if per_char == 0 {
+            mark();
+            self.e.text(text)?;
+        } else {
+            for ch in text.chars() {
+                mark();
+                if ch == '\n' {
+                    self.e.key(Key::Return, Direction::Click)?;
+                } else {
+                    self.e.text(&ch.to_string())?;
+                }
+                std::thread::sleep(Duration::from_millis(per_char));
+            }
+        }
+        mark();
+        Ok(())
+    }
+
+    /// "ctrl+shift+t", "enter", "alt+f4", "super", "volume_up"
+    pub fn keys(&mut self, combo: &str) -> Result<()> {
+        let parts: Vec<Key> = combo
+            .split(['+', ' '])
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| parse_key(p.trim()).ok_or_else(|| anyhow!("unknown key '{p}'")))
+            .collect::<Result<_>>()?;
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let (mods, last) = parts.split_at(parts.len() - 1);
+        for m in mods {
+            mark();
+            self.e.key(*m, Direction::Press)?;
+        }
+        mark();
+        let r = self.e.key(last[0], Direction::Click);
+        for m in mods.iter().rev() {
+            mark();
+            let _ = self.e.key(*m, Direction::Release);
+        }
+        mark();
+        r?;
+        Ok(())
+    }
+
+    pub fn scroll(&mut self, dy: i32, dx: i32) -> Result<()> {
+        mark();
+        if dy != 0 {
+            self.e.scroll(dy, Axis::Vertical)?;
+        }
+        if dx != 0 {
+            self.e.scroll(dx, Axis::Horizontal)?;
+        }
+        mark();
+        Ok(())
+    }
+}
+
+pub fn parse_key(k: &str) -> Option<Key> {
+    let l = k.to_lowercase();
+    Some(match l.as_str() {
+        "ctrl" | "control" | "ctl" => Key::Control,
+        "shift" => Key::Shift,
+        "alt" | "option" => Key::Alt,
+        "super" | "win" | "windows" | "meta" | "cmd" | "command" => Key::Meta,
+        "enter" | "return" => Key::Return,
+        "esc" | "escape" => Key::Escape,
+        "tab" => Key::Tab,
+        "space" | "spacebar" => Key::Space,
+        "backspace" | "back" => Key::Backspace,
+        "delete" | "del" => Key::Delete,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" | "page_up" | "pgup" => Key::PageUp,
+        "pagedown" | "page_down" | "pgdn" => Key::PageDown,
+        "up" | "arrowup" | "up_arrow" => Key::UpArrow,
+        "down" | "arrowdown" | "down_arrow" => Key::DownArrow,
+        "left" | "arrowleft" | "left_arrow" => Key::LeftArrow,
+        "right" | "arrowright" | "right_arrow" => Key::RightArrow,
+        "capslock" => Key::CapsLock,
+        "volume_up" | "volumeup" => Key::VolumeUp,
+        "volume_down" | "volumedown" => Key::VolumeDown,
+        "mute" | "volume_mute" => Key::VolumeMute,
+        "play" | "pause" | "playpause" | "play_pause" => Key::MediaPlayPause,
+        "next" | "next_track" => Key::MediaNextTrack,
+        "prev" | "previous" | "prev_track" => Key::MediaPrevTrack,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
+        "plus" => Key::Unicode('+'),
+        "minus" => Key::Unicode('-'),
+        _ => {
+            let mut cs = k.chars();
+            let c = cs.next()?;
+            if cs.next().is_some() {
+                return None;
+            }
+            // shortcuts use the lowercase key; shift is a separate modifier
+            Key::Unicode(c.to_ascii_lowercase())
+        }
+    })
+}

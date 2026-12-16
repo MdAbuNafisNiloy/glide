@@ -1,0 +1,2445 @@
+//! The small Nuvra panel, the see-through overlay (agent cursor, notes,
+//! working border), global hotkey, Esc-Esc stop and voice wiring.
+
+use crate::agent::{self, Ev, Shared};
+use crate::config::{ActionSpeed, DecisionKind, ModelRef, Price, Provider, Settings, TtsEngine, Wire};
+use crate::keys::{self, KeyEntry, KeyStore};
+use crate::voice::{models, stt, tts::Tts};
+use eframe::egui::{self, Color32, RichText};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub static PANEL_FOCUSED: AtomicBool = AtomicBool::new(false);
+pub static PANEL_HOVERED: AtomicBool = AtomicBool::new(false);
+
+
+#[derive(Clone)]
+enum Line {
+    You(String),
+    Nuvra(String),
+    Step(String),
+    Err(String),
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum View {
+    Pill,
+    Chat,
+    Settings,
+}
+
+/// Sizes of the shapes (without the shadow margin).
+const CLOUD: egui::Vec2 = egui::vec2(66.0, 54.0);
+const CHIP_H: f32 = 30.0;
+const HUD: egui::Vec2 = egui::vec2(640.0, 72.0);
+const REVIEW_H: f32 = 208.0;
+const WAIT_H: f32 = 92.0;
+const PANEL_H: f32 = 330.0;
+const GAP: f32 = 8.0;
+const SETTINGS: egui::Vec2 = egui::vec2(520.0, 680.0);
+
+/// Window size at start (the idle cloud).
+pub fn start_size() -> (f32, f32) {
+    let m = margin();
+    (CLOUD.x + 2.0 * m, CLOUD.y + 2.0 * m)
+}
+
+/// What the window looks like right now.
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Form {
+    /// idle: just the little cloud
+    Cloud,
+    /// the cloud with a small label under it: listening, done, a note
+    Chip,
+    /// working: the dark glass task bar
+    Hud,
+    /// the task bar with a text box (cloud clicked or hotkey)
+    Input,
+    /// the task bar with the step list under it
+    Details,
+    Settings,
+}
+
+/// A card that drops out under the task bar.
+#[derive(PartialEq, Clone)]
+enum Card {
+    Approve(String),
+    Waiting(String),
+}
+
+impl Card {
+    fn height(&self) -> f32 {
+        match self {
+            Card::Approve(_) => REVIEW_H,
+            Card::Waiting(_) => WAIT_H,
+        }
+    }
+}
+
+/// See-through glass look (set at start when a compositor is running).
+pub static GLASS: AtomicBool = AtomicBool::new(false);
+
+/// Room around the shapes for their soft shadow (only with glass).
+pub fn margin() -> f32 {
+    if GLASS.load(Ordering::Relaxed) {
+        16.0
+    } else {
+        0.0
+    }
+}
+
+fn lerp_c(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
+}
+
+/// Cloudy white glass: soft shadow, frosted fill, a cool tint toward the
+/// bottom and a hairline edge. `edge` adds a coloured rim (amber for a safety check).
+fn paint_body(p: &egui::Painter, r: egui::Rect, radius: f32) {
+    paint_glass(p, r, radius, None);
+}
+
+fn paint_glass(p: &egui::Painter, r: egui::Rect, radius: f32, edge: Option<Color32>) {
+    let glass = GLASS.load(Ordering::Relaxed);
+    let t = pal();
+    if glass {
+        let sh = egui::epaint::Shadow { offset: [0, 7], blur: 24, spread: 0, color: t.shadow };
+        p.add(sh.as_shape(r, radius));
+        if let Some(e) = edge {
+            let glow = egui::epaint::Shadow { offset: [0, 0], blur: 16, spread: 0, color: e.gamma_multiply(0.30) };
+            p.add(glow.as_shape(r, radius));
+        }
+    }
+    p.rect_filled(r, radius, if glass { t.fill } else { t.solid });
+    // bottom tint, shaped like the body itself (a fan over the rounded outline)
+    let rad = radius.min(r.width() / 2.0).min(r.height() / 2.0);
+    let y0 = r.top() + r.height() * 0.35;
+    let col = |y: f32| if y <= y0 { Color32::TRANSPARENT } else { t.tint_bot.gamma_multiply(((y - y0) / (r.bottom() - y0).max(1.0)).clamp(0.0, 1.0)) };
+    let mut mesh = egui::Mesh::default();
+    let c = r.center();
+    mesh.colored_vertex(c, col(c.y));
+    let corners = [
+        (egui::pos2(r.right() - rad, r.bottom() - rad), 0.0f32),
+        (egui::pos2(r.left() + rad, r.bottom() - rad), 0.25),
+        (egui::pos2(r.left() + rad, r.top() + rad), 0.5),
+        (egui::pos2(r.right() - rad, r.top() + rad), 0.75),
+    ];
+    let n = 10;
+    for (cc, a0) in corners {
+        for i in 0..=n {
+            let a = (a0 + 0.25 * i as f32 / n as f32) * std::f32::consts::TAU;
+            let q = cc + egui::vec2(a.cos(), a.sin()) * (rad - 0.5).max(0.0);
+            mesh.colored_vertex(q, col(q.y));
+        }
+    }
+    let m = mesh.vertices.len() as u32;
+    for i in 1..m {
+        mesh.add_triangle(0, i, if i + 1 < m { i + 1 } else { 1 });
+    }
+    p.add(mesh);
+    let rim = edge.map(|e| egui::Stroke::new(t.rim_w.max(1.5), e.gamma_multiply(0.9))).unwrap_or(egui::Stroke::new(t.rim_w, t.rim));
+    p.rect_stroke(r, radius, rim, egui::StrokeKind::Inside);
+    p.rect_stroke(r.shrink(1.5), (radius - 1.5).max(0.0), egui::Stroke::new(1.0, t.rim_in), egui::StrokeKind::Inside);
+}
+
+/// A filled circle shaded from `top` to `bot` down the height `y0..y1`.
+fn grad_circle(p: &egui::Painter, c: egui::Pos2, r: f32, top: Color32, bot: Color32, y0: f32, y1: f32) {
+    let mut m = egui::Mesh::default();
+    let col = |y: f32| lerp_c(top, bot, (y - y0) / (y1 - y0).max(1.0));
+    m.colored_vertex(c, col(c.y));
+    let n = 32;
+    for i in 0..=n {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        let q = c + egui::vec2(a.cos(), a.sin()) * r;
+        m.colored_vertex(q, col(q.y));
+    }
+    for i in 1..=n as u32 {
+        m.add_triangle(0, i, i + 1);
+    }
+    p.add(m);
+}
+
+/// A soft radial glow: `col` at the centre fading to nothing at the rim.
+fn soft_disc(p: &egui::Painter, c: egui::Pos2, r: f32, col: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(c, col);
+    let n = 36;
+    for i in 0..=n {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        m.colored_vertex(c + egui::vec2(a.cos(), a.sin()) * r, Color32::TRANSPARENT);
+    }
+    for i in 1..=n as u32 {
+        m.add_triangle(0, i, i + 1);
+    }
+    p.add(m);
+}
+
+/// The Nuvra cloud: a few soft puffs shaded periwinkle to aqua, with three
+/// small voice bars in the middle that move with the mic or the voice.
+fn paint_cloud(p: &egui::Painter, c: egui::Pos2, k: f32, a: f32, t: f32, level: f32, listening: bool, speaking: bool, off: bool) {
+    if a <= 0.01 {
+        return;
+    }
+    let breathe = 1.0 + (t * 1.6).sin() * 0.015;
+    let k = k * breathe;
+    let al = |col: Color32| col.gamma_multiply(a);
+    let glow = if listening { pal().accent } else { pal().cloud_bot };
+    let gr = (27.0 + if listening { (level * 60.0).min(8.0) } else { 0.0 }) * k;
+    soft_disc(p, c + egui::vec2(0.0, 3.0 * k), gr * 1.15, al(glow.gamma_multiply(if listening { 0.45 } else { 0.28 })));
+    let puffs = [(-12.5, 5.0, 11.0), (12.5, 5.5, 10.5), (0.0, 7.0, 13.0), (-5.0, -5.0, 12.0), (8.0, -3.0, 10.0)];
+    let (y0, y1) = (c.y - 17.0 * k, c.y + 19.0 * k);
+    let (top, bot) = if off { (Color32::from_rgb(200, 206, 222), Color32::from_rgb(140, 148, 170)) } else { (pal().cloud_top, pal().cloud_bot) };
+    for (dx, dy, r) in puffs {
+        grad_circle(p, c + egui::vec2(dx * k, dy * k), r * k, al(top), al(bot), y0, y1);
+    }
+    // aqua tint low on the right, and a soft highlight high on the left
+    soft_disc(p, c + egui::vec2(10.0 * k, 9.0 * k), 11.0 * k, al(pal().teal.gamma_multiply(0.55)));
+    soft_disc(p, c + egui::vec2(-6.0 * k, -8.0 * k), 9.0 * k, al(Color32::from_rgba_unmultiplied(255, 255, 255, 150)));
+    // voice bars
+    let base = [6.0, 11.0, 6.0];
+    for (i, b) in base.iter().enumerate() {
+        let wob = if speaking {
+            ((t * 9.0 + i as f32 * 1.4).sin() * 0.5 + 0.5) * 5.0
+        } else if listening {
+            (level * 90.0).min(6.0) * (0.6 + 0.4 * ((t * 7.0 + i as f32).sin() * 0.5 + 0.5))
+        } else {
+            0.0
+        };
+        let h = (b + wob) * k;
+        let x = c.x + (-5.5 + i as f32 * 5.5) * k;
+        p.rect_filled(egui::Rect::from_center_size(egui::pos2(x, c.y + 3.0 * k), egui::vec2(3.2 * k, h)), 1.6 * k, al(Color32::WHITE));
+    }
+    if off {
+        p.line_segment([c + egui::vec2(-9.0 * k, -5.0 * k), c + egui::vec2(9.0 * k, 11.0 * k)], egui::Stroke::new(1.8 * k, al(Color32::WHITE)));
+    }
+}
+
+/// Elapsed-time ring: a faint track and a gradient arc that sweeps once a minute.
+fn paint_ring(p: &egui::Painter, c: egui::Pos2, r: f32, secs: f32) {
+    p.circle_stroke(c, r, egui::Stroke::new(3.5, pal().tint(34)));
+    let frac = (secs % 60.0) / 60.0;
+    let n = (64.0 * frac).ceil().max(2.0) as usize;
+    let a0 = -std::f32::consts::FRAC_PI_2;
+    for i in 0..n {
+        let f0 = i as f32 / n as f32 * frac;
+        let f1 = (i + 1) as f32 / n as f32 * frac;
+        let (b0, b1) = (a0 + f0 * std::f32::consts::TAU, a0 + f1 * std::f32::consts::TAU);
+        let col = lerp_c(pal().teal, pal().accent, f0 / frac.max(0.01));
+        p.line_segment([c + egui::vec2(b0.cos(), b0.sin()) * r, c + egui::vec2(b1.cos(), b1.sin()) * r], egui::Stroke::new(3.5, col));
+    }
+    let s = secs as u32;
+    p.text(c, egui::Align2::CENTER_CENTER, format!("{:02}:{:02}", s / 60, s % 60), egui::FontId::proportional(12.5), pal().text);
+}
+
+/// A row of thin bars: the mic level while listening, a ripple while Nuvra speaks,
+/// a calm line otherwise.
+fn paint_wave(p: &egui::Painter, r: egui::Rect, levels: &std::collections::VecDeque<f32>, t: f32, mode: u8) {
+    let n = 18;
+    let step = r.width() / n as f32;
+    for i in 0..n {
+        let x = r.left() + step * (i as f32 + 0.5);
+        let env = 1.0 - ((i as f32 - (n as f32 - 1.0) / 2.0).abs() / (n as f32 / 2.0)).powf(1.6);
+        let v = match mode {
+            1 => levels.get(levels.len().saturating_sub(n) + i).copied().unwrap_or(0.0) * 14.0,
+            2 => ((t * 8.0 + i as f32 * 0.7).sin() * 0.5 + 0.5) * env,
+            _ => ((t * 2.0 + i as f32 * 0.5).sin() * 0.5 + 0.5) * env * 0.25,
+        };
+        let h = (3.0 + v.min(1.0) * (r.height() - 3.0)).max(3.0);
+        let col = lerp_c(pal().teal, pal().accent, i as f32 / n as f32);
+        p.rect_filled(egui::Rect::from_center_size(egui::pos2(x, r.center().y), egui::vec2(2.4, h)), 1.2, col);
+    }
+}
+
+/// A small coloured dot used in the status caption.
+fn dot(ui: &mut egui::Ui, c: Color32) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+    ui.painter().circle_filled(r.center(), 3.2, c);
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Icon {
+    Menu,
+    Up,
+    Down,
+    Stop,
+    Close,
+}
+
+/// A round 30px button with a painted icon (no font glyphs needed).
+fn icon_button(ui: &mut egui::Ui, icon: Icon, on: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+    paint_icon_button(ui, r, &resp, icon, on);
+    resp
+}
+
+fn paint_icon_button(ui: &egui::Ui, r: egui::Rect, resp: &egui::Response, icon: Icon, on: bool) {
+    let p = ui.painter();
+    let c = r.center();
+    let fill = match icon {
+        Icon::Stop => RED,
+        _ if on => pal().accent.gamma_multiply(0.15),
+        _ if resp.hovered() => Color32::from_rgba_unmultiplied(59, 110, 246, 22),
+        _ => Color32::TRANSPARENT,
+    };
+    p.circle_filled(c, if icon == Icon::Stop { 12.0 } else { 14.0 }, fill);
+    let fg = match icon {
+        Icon::Stop => Color32::WHITE,
+        _ if on => pal().accent,
+        _ => pal().muted,
+    };
+    let st = egui::Stroke::new(1.8, fg);
+    match icon {
+        Icon::Menu => {
+            for dy in [-5.0, 0.0, 5.0] {
+                p.line_segment([c + egui::vec2(-6.0, dy), c + egui::vec2(6.0, dy)], st);
+            }
+        }
+        Icon::Up => {
+            p.line_segment([c + egui::vec2(-5.0, 2.5), c + egui::vec2(0.0, -2.5)], st);
+            p.line_segment([c + egui::vec2(0.0, -2.5), c + egui::vec2(5.0, 2.5)], st);
+        }
+        Icon::Down => {
+            p.line_segment([c + egui::vec2(-5.0, -2.5), c + egui::vec2(0.0, 2.5)], st);
+            p.line_segment([c + egui::vec2(0.0, 2.5), c + egui::vec2(5.0, -2.5)], st);
+        }
+        Icon::Stop => {
+            p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(8.0, 8.0)), 1.5, fg);
+        }
+        Icon::Close => {
+            p.line_segment([c + egui::vec2(-4.5, -4.5), c + egui::vec2(4.5, 4.5)], st);
+            p.line_segment([c + egui::vec2(-4.5, 4.5), c + egui::vec2(4.5, -4.5)], st);
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Models,
+    Keys,
+    Voice,
+    Behavior,
+    Theme,
+    Usage,
+}
+
+enum Bg {
+    Models(String, Result<Vec<String>, String>),
+    Hotkey,
+    VoiceReady(Result<(), String>),
+}
+
+pub struct NuvraApp {
+    s: Settings,
+    ks: KeyStore,
+    sh: Arc<Shared>,
+    rx: Receiver<Ev>,
+    tx: Sender<Ev>,
+    bg_rx: Receiver<Bg>,
+    bg_tx: Sender<Bg>,
+    lines: Vec<Line>,
+    input: String,
+    status: String,
+    view: View,
+    tab: Tab,
+    listener: Option<stt::Listener>,
+    partial: String,
+    mic_on: bool,
+    mic_error: Option<String>,
+    tts: Tts,
+    spoke_this_task: bool,
+    last_tts_end: Instant,
+    /// what Nuvra said lately, so its own voice coming back is never taken as a request
+    said_recent: std::collections::VecDeque<(Instant, String)>,
+    /// a short "didn't catch that" hint in the pill
+    heard_hint: Option<(String, Instant)>,
+    dl: Arc<Mutex<models::Progress>>,
+    dl_running: bool,
+    models_cache: std::collections::HashMap<String, Vec<String>>,
+    new_key: std::collections::HashMap<String, (String, String)>,
+    show_key: Option<(String, usize)>,
+    hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
+    hotkey_id: Option<u32>,
+    hotkey_err: Option<String>,
+    overlay_on: bool,
+    queue: std::collections::VecDeque<String>,
+    now_doing: String,
+    focus_input: bool,
+    /// the window's current inner size
+    applied: egui::Vec2,
+    /// when the running task started (for the time ring)
+    task_started: Option<Instant>,
+    /// recent mic levels for the voice bars
+    levels: std::collections::VecDeque<f32>,
+    /// the review card's picture of the target, and a key to tell when it changes
+    preview: Option<(egui::TextureHandle, usize)>,
+    last_card_h: f32,
+    /// the frame the cloud's right-click menu was last open (the window grows to fit it)
+    menu_seen: u64,
+    /// the text box is open (orb clicked or hotkey)
+    input_open: bool,
+    /// when the last task finished, and what to show for it
+    done_at: Option<(Instant, String)>,
+    /// grow toward the left (panel sits on the right half of the screen)
+    anchor_right: bool,
+    last_progress: String,
+    last_progress_said: Instant,
+    notice: Option<(String, Instant)>,
+    new_provider: String,
+    ctx: egui::Context,
+}
+
+fn notify_of(ctx: &egui::Context) -> agent::Notify {
+    let c = ctx.clone();
+    Arc::new(move || c.request_repaint())
+}
+
+impl NuvraApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> NuvraApp {
+        let mut s = Settings::load();
+        // the natural voice is an optional extra; without its files use the system voice
+        if s.tts_engine == TtsEngine::Piper && !models::piper_exe().exists() {
+            s.tts_engine = TtsEngine::System;
+        }
+        crate::cursor::set_enabled(true);
+        let ks = KeyStore::load();
+        keys::set_global(ks.clone());
+        let (tx, rx) = channel();
+        let (bg_tx, bg_rx) = channel();
+        let sh = Arc::new(Shared::default());
+        set_theme(&s.theme);
+        style(&cc.egui_ctx);
+        let tts = Tts::new(s.tts_engine, s.piper_voice.clone(), s.tts_rate);
+        let mut app = NuvraApp {
+            ks,
+            sh: sh.clone(),
+            rx,
+            tx,
+            bg_rx,
+            bg_tx: bg_tx.clone(),
+            lines: vec![],
+            input: String::new(),
+            status: "Ready".into(),
+            view: View::Pill,
+            tab: Tab::Models,
+            listener: None,
+            partial: String::new(),
+            mic_on: false,
+            mic_error: None,
+            tts,
+            spoke_this_task: false,
+            last_tts_end: Instant::now(),
+            said_recent: std::collections::VecDeque::new(),
+            heard_hint: None,
+            dl: Arc::new(Mutex::new(models::Progress::default())),
+            dl_running: false,
+            models_cache: Default::default(),
+            new_key: Default::default(),
+            show_key: None,
+            hotkeys: None,
+            hotkey_id: None,
+            hotkey_err: None,
+            overlay_on: true,
+            queue: Default::default(),
+            now_doing: String::new(),
+            focus_input: false,
+            applied: CLOUD,
+            task_started: None,
+            levels: Default::default(),
+            preview: None,
+            last_card_h: REVIEW_H,
+            menu_seen: 0,
+            input_open: false,
+            done_at: None,
+            anchor_right: true,
+            last_progress: String::new(),
+            last_progress_said: Instant::now(),
+            notice: None,
+            new_provider: String::new(),
+            ctx: cc.egui_ctx.clone(),
+            s,
+        };
+        if app.ks.providers.values().all(|v| v.is_empty()) && app.s.provider(&app.s.main.provider).map(|p| p.needs_key).unwrap_or(true) {
+            app.lines.push(Line::Nuvra("Add an API key in Settings → Keys to start. Local commands like \"open firefox\" work without one.".into()));
+        }
+        app.register_hotkey();
+        start_watchers(sh, cc.egui_ctx.clone(), bg_tx);
+        if (app.s.voice_enabled && stt::ready(&app.s.stt_dir()).is_ok()) || std::env::var_os("NUVRA_TEST_HEAR").is_some() {
+            app.set_mic(true);
+        }
+        app
+    }
+
+    fn register_hotkey(&mut self) {
+        use global_hotkey::hotkey::HotKey;
+        use std::str::FromStr;
+        if self.hotkeys.is_none() {
+            match global_hotkey::GlobalHotKeyManager::new() {
+                Ok(m) => self.hotkeys = Some(m),
+                Err(e) => {
+                    self.hotkey_err = Some(format!("global hotkey unavailable: {e}"));
+                    return;
+                }
+            }
+        }
+        let m = self.hotkeys.as_ref().unwrap();
+        if let Some(id) = self.hotkey_id.take() {
+            if let Ok(h) = HotKey::from_str(&self.s.hotkey) {
+                if h.id() != id {
+                    // unregister by building the old one is not possible without its text; ignore
+                }
+            }
+        }
+        match HotKey::from_str(&self.s.hotkey.replace(' ', "")) {
+            Ok(h) => match m.register(h) {
+                Ok(()) => {
+                    self.hotkey_id = Some(h.id());
+                    self.hotkey_err = None;
+                }
+                Err(e) => self.hotkey_err = Some(format!("couldn't register {}: {e}", self.s.hotkey)),
+            },
+            Err(e) => self.hotkey_err = Some(format!("bad hotkey {}: {e}", self.s.hotkey)),
+        }
+    }
+
+    fn set_mic(&mut self, on: bool) {
+        if on {
+            if let Some(l) = &self.listener {
+                l.muted.store(false, Ordering::SeqCst);
+                self.mic_on = true;
+                return;
+            }
+            let started = match std::env::var_os("NUVRA_TEST_HEAR") {
+                Some(p) => Ok(stt::start_scripted(p.into(), notify_of(&self.ctx))),
+                None => stt::start(&self.s.stt_dir(), notify_of(&self.ctx)),
+            };
+            match started {
+                Ok(l) => {
+                    self.listener = Some(l);
+                    self.mic_on = true;
+                    self.mic_error = None;
+                }
+                Err(e) => {
+                    self.mic_on = false;
+                    self.mic_error = Some(e.to_string());
+                }
+            }
+        } else {
+            if let Some(l) = &self.listener {
+                l.muted.store(true, Ordering::SeqCst);
+            }
+            self.mic_on = false;
+            self.partial.clear();
+        }
+    }
+
+    fn submit(&mut self, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let l = text.to_lowercase();
+        let l = l.trim_end_matches(['.', '!']);
+        // answers to a pending "Okay to ...?"
+        if self.sh.pending_ok.lock().unwrap().is_some() {
+            if let Some(yes) = yes_no(l) {
+                *self.sh.ok_answer.lock().unwrap() = Some(yes);
+                self.lines.push(Line::You(text));
+                return;
+            }
+        }
+        if ["stop", "stop it", "cancel", "never mind", "nevermind", "abort", "quit it"].contains(&l) {
+            self.stop();
+            self.lines.push(Line::You(text));
+            return;
+        }
+        self.lines.push(Line::You(text.clone()));
+        if self.sh.busy.load(Ordering::SeqCst) {
+            if is_steering(l) {
+                // a correction to the task under way
+                self.sh.steering.lock().unwrap().push(text);
+            } else {
+                // a new task: do it right after this one
+                self.queue.push_back(text);
+                self.lines.push(Line::Step("I'll do that next".into()));
+            }
+            return;
+        }
+        self.tts.stop();
+        self.start_task(text);
+    }
+
+    fn start_task(&mut self, text: String) {
+        self.task_started = Some(Instant::now());
+        self.spoke_this_task = false;
+        *self.sh.target_window.lock().unwrap() = LAST_FOREIGN.lock().unwrap().clone();
+        let mut s = self.s.clone();
+        s.prices = self.s.prices.clone();
+        self.status = "Working".into();
+        self.now_doing.clear();
+        self.last_progress.clear();
+        agent::spawn(s, self.sh.clone(), self.tx.clone(), notify_of(&self.ctx), text);
+    }
+
+    fn stop(&mut self) {
+        self.queue.clear();
+        self.sh.stop.store(true, Ordering::SeqCst);
+        *self.sh.ok_answer.lock().unwrap() = Some(false);
+        self.tts.stop();
+        if self.sh.busy.load(Ordering::SeqCst) {
+            self.status = "Stopping".into();
+        }
+    }
+
+    fn next_in_queue(&mut self) {
+        if let Some(t) = self.queue.pop_front() {
+            // the last task ended; the next one you gave starts right away
+            self.sh.stop.store(false, Ordering::SeqCst);
+            self.start_task(t);
+        }
+    }
+
+    fn speak(&mut self, t: &str) {
+        if self.s.speak_replies && self.s.tts_engine != TtsEngine::Off {
+            self.say_out(t);
+            self.spoke_this_task = true;
+        }
+    }
+
+    /// Speak, and remember it so the mic doesn't hear it as a new request.
+    fn say_out(&mut self, t: &str) {
+        self.tts.say(t);
+        self.last_tts_end = Instant::now();
+        self.go_deaf();
+        self.said_recent.push_back((Instant::now(), t.to_string()));
+        while self.said_recent.len() > 8 || self.said_recent.front().map(|(w, _)| w.elapsed() > Duration::from_secs(60)).unwrap_or(false) {
+            self.said_recent.pop_front();
+        }
+    }
+
+    /// Stop feeding the recognizer right away (Nuvra is about to talk).
+    fn go_deaf(&mut self) {
+        if let Some(l) = &self.listener {
+            if !l.muted.swap(true, Ordering::SeqCst) {
+                l.reset.store(true, Ordering::SeqCst);
+            }
+        }
+        self.partial.clear();
+    }
+
+    fn pump(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Ev::Status(s) => self.status = s,
+                Ev::Step(s) => {
+                    // raw steps ("click #3") stay out of the activity list; notes stay in
+                    if s.starts_with("Noted") || s.starts_with("Stopped") || s.starts_with("Paused") {
+                        self.lines.push(Line::Step(s.clone()));
+                    } else {
+                        self.now_doing = s;
+                    }
+                }
+                Ev::Progress(p) => {
+                    self.now_doing = format!("{p}…");
+                    self.lines.push(Line::Step(p.clone()));
+                    // say it out loud if nothing else is being said
+                    if self.s.speak_replies && !self.tts.speaking.load(Ordering::Relaxed) && self.last_progress_said.elapsed() > Duration::from_millis(900) && self.sh.pending_ok.lock().unwrap().is_none() {
+                        self.say_out(&p.clone());
+                        self.last_progress_said = Instant::now();
+                    }
+                    self.last_progress = p;
+                }
+                Ev::Say(t) => {
+                    self.lines.push(Line::Nuvra(t.clone()));
+                    self.speak(&t);
+                }
+                Ev::Ask(q) => {
+                    self.lines.push(Line::Nuvra(q.clone()));
+                    self.status = "Waiting for you".into();
+                    self.speak(&q);
+                }
+                Ev::Done(m) => {
+                    self.status = "Ready".into();
+                    // a filler like "On it." is no way to finish a task
+                    let low = m.trim().trim_end_matches(['.', '!']).to_lowercase();
+                    let m = if ["on it", "okay", "ok", "sure", "working on it", "got it", "alright"].contains(&low.as_str()) { "Done".to_string() } else { m };
+                    let from = self.lines.iter().rposition(|l| matches!(l, Line::You(_))).unwrap_or(0);
+                    let already = self.lines[from..].iter().any(|l| matches!(l, Line::Nuvra(x) if x.eq_ignore_ascii_case(&m)));
+                    if m == "Done" {
+                        self.lines.push(Line::Nuvra("Done.".into()));
+                    } else if !already && m != "Stopped" {
+                        self.lines.push(Line::Nuvra(m.clone()));
+                    } else if m == "Stopped" {
+                        self.lines.push(Line::Step("Stopped".into()));
+                    }
+                    self.done_at = Some((Instant::now(), if m == "Done" { "Done".to_string() } else { m.clone() }));
+                    let same = m.eq_ignore_ascii_case(&self.last_progress);
+                    if (m == "Done" || !self.spoke_this_task) && m != "Stopped" && !same {
+                        let m2 = if m == "Done" { "Done.".to_string() } else { m };
+                        self.speak(&m2);
+                    }
+                    self.now_doing.clear();
+                    self.next_in_queue();
+                }
+                Ev::Error(e) => {
+                    self.status = "Ready".into();
+                    self.lines.push(Line::Err(e.clone()));
+                    self.notice = Some((format!("Couldn't finish: {}", crate::plan::clip(&e, 80)), Instant::now()));
+                    self.speak(&format!("Sorry, {}", crate::plan::clip(&e, 90)));
+                    self.now_doing.clear();
+                    self.next_in_queue();
+                }
+            }
+        }
+        if self.lines.len() > 300 {
+            self.lines.drain(0..100);
+        }
+        while let Ok(b) = self.bg_rx.try_recv() {
+            match b {
+                Bg::Models(p, r) => match r {
+                    Ok(v) => {
+                        self.notice = Some((format!("{} models found", v.len()), Instant::now()));
+                        self.models_cache.insert(p, v);
+                    }
+                    Err(e) => self.notice = Some((format!("Couldn't list models: {e}"), Instant::now())),
+                },
+                Bg::Hotkey => {
+                    if self.input_open {
+                        self.input_open = false;
+                    } else {
+                        self.open_input();
+                    }
+                }
+                Bg::VoiceReady(r) => {
+                    self.dl_running = false;
+                    match r {
+                        Ok(()) => {
+                            self.tts = Tts::new(self.s.tts_engine, self.s.piper_voice.clone(), self.s.tts_rate);
+                            self.s.voice_enabled = true;
+                            self.set_mic(true);
+                            if self.mic_on {
+                                self.speak("Ready. What should I do?");
+                            }
+                        }
+                        Err(e) => self.notice = Some((format!("Download failed: {e}"), Instant::now())),
+                    }
+                }
+            }
+        }
+        // voice. Nuvra's own voice must never reach the recognizer: the mic is
+        // deaf while it talks and for a moment after, and anything that still
+        // sounds like what it just said is dropped.
+        let speaking = self.tts.speaking.load(Ordering::Relaxed);
+        if speaking {
+            self.last_tts_end = Instant::now();
+        }
+        let deaf = speaking || self.last_tts_end.elapsed() < Duration::from_millis(ECHO_TAIL_MS);
+        let mut finals = vec![];
+        if let Some(l) = &self.listener {
+            let want_muted = !self.mic_on || deaf;
+            if l.muted.swap(want_muted, Ordering::SeqCst) != want_muted {
+                // muting or un-muting: forget any half-heard words
+                l.reset.store(true, Ordering::SeqCst);
+            }
+            while let Ok(h) = l.rx.try_recv() {
+                if deaf {
+                    continue;
+                }
+                match h {
+                    stt::Heard::Partial(p) => self.partial = p,
+                    stt::Heard::Final(f, conf) => {
+                        self.partial.clear();
+                        finals.push((f, conf));
+                    }
+                    stt::Heard::Error(e) => crate::log::warn(&e),
+                }
+            }
+        }
+        if deaf {
+            self.partial.clear();
+            self.ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        for (f, conf) in finals {
+            let said: Vec<&str> = self.said_recent.iter().filter(|(w, _)| w.elapsed() < Duration::from_secs(30)).map(|(_, t)| t.as_str()).collect();
+            if said.iter().any(|t| echo(&f, t)) {
+                crate::log::info(&format!("dropped (own voice): {f}"));
+                continue;
+            }
+            let pending = self.sh.pending_ok.lock().unwrap().is_some();
+            let busy = self.sh.busy.load(Ordering::SeqCst);
+            match heard(&f, conf, pending, busy) {
+                Some(text) => self.submit(text),
+                None => {
+                    crate::log::info(&format!("dropped (not a request, conf {conf:.2}): {f}"));
+                    self.heard_hint = Some((f, Instant::now()));
+                }
+            }
+        }
+    }
+
+    /// Open the text box (cloud clicked or hotkey) and take the keyboard.
+    fn open_input(&mut self) {
+        self.input_open = true;
+        self.focus_input = true;
+        if self.view != View::Settings {
+            self.view = View::Pill;
+        }
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if self.s.voice_enabled && !self.mic_on && stt::ready(&self.s.stt_dir()).is_ok() {
+            self.set_mic(true);
+        }
+    }
+
+    /// Which shape to show now. Just the cloud unless there is something to
+    /// show, and back to the cloud on its own once there isn't.
+    fn form(&self) -> Form {
+        match self.view {
+            View::Settings => return Form::Settings,
+            View::Chat => return Form::Details,
+            View::Pill => {}
+        }
+        if self.input_open {
+            return Form::Input;
+        }
+        if self.sh.busy.load(Ordering::SeqCst) || self.sh.pending_ok.lock().unwrap().is_some() {
+            return Form::Hud;
+        }
+        if self.chip().is_some() {
+            Form::Chip
+        } else {
+            Form::Cloud
+        }
+    }
+
+    /// A card under the task bar: a safety review, or a pause for a lock screen or password.
+    fn card(&self) -> Option<Card> {
+        if let Some(q) = self.sh.pending_ok.lock().unwrap().clone() {
+            return Some(Card::Approve(q));
+        }
+        if self.sh.busy.load(Ordering::SeqCst) && self.status.starts_with("Waiting for") {
+            return Some(Card::Waiting(self.status.clone()));
+        }
+        None
+    }
+
+    /// The small label under the cloud when idle: (kind, text). Kinds: 0 dot
+    /// green, 1 check, 2 voice, 3 note, 4 failed, 5 download, 6 partial words.
+    fn chip(&self) -> Option<(u8, String)> {
+        if self.dl_running {
+            let p = self.dl.lock().unwrap().clone();
+            let frac = if p.total > 0 { p.got as f32 / p.total as f32 } else { 0.0 };
+            return Some((5, format!("Getting the speech model  {:.0}%", frac * 100.0)));
+        }
+        if !self.partial.is_empty() {
+            return Some((6, crate::plan::clip(&self.partial, 60)));
+        }
+        if let Some((t, m)) = &self.done_at {
+            if t.elapsed() < Duration::from_millis(2600) {
+                return Some((1, crate::plan::clip(m, 60)));
+            }
+        }
+        if let Some((n, t)) = &self.notice {
+            if t.elapsed() < Duration::from_secs(5) {
+                let bad = n.contains("failed") || n.starts_with("Couldn't");
+                return Some((if bad { 4 } else { 3 }, crate::plan::clip(n, 70)));
+            }
+        }
+        if self.tts.speaking.load(Ordering::Relaxed) {
+            return Some((2, "Speaking".into()));
+        }
+        if let Some(q) = self.queue.front() {
+            return Some((3, format!("Next: {}", crate::plan::clip(q, 50))));
+        }
+        if self.mic_on {
+            return Some((0, "Listening".into()));
+        }
+        None
+    }
+
+    fn chip_width(&self, ctx: &egui::Context) -> f32 {
+        let Some((kind, text)) = self.chip() else { return CLOUD.x };
+        let font = egui::FontId::proportional(13.0);
+        let w = ctx.fonts_mut(|f| f.layout_no_wrap(text, font, pal().text).size().x);
+        let extra = if kind == 0 || kind == 6 { 26.0 } else { 0.0 };
+        (w + 14.0 + 16.0 + extra + 14.0).clamp(96.0, 440.0)
+    }
+
+    /// The line in the task bar's small chip: which step, or what it waits for.
+    fn step_caption(&self) -> (String, Color32) {
+        if self.sh.pending_ok.lock().unwrap().is_some() {
+            return ("Paused  ·  waiting for your OK".into(), WARN);
+        }
+        if self.status.starts_with("Waiting for") {
+            let what = if self.status.contains("unlock") { "screen locked" } else { "password prompt" };
+            return (format!("Paused  ·  {what}"), WARN);
+        }
+        if !self.sh.busy.load(Ordering::SeqCst) {
+            return if self.mic_on { ("Listening  ·  or type, Enter sends".into(), GREEN) } else { ("Enter sends  ·  Esc closes".into(), pal().muted) };
+        }
+        let from = self.lines.iter().rposition(|l| matches!(l, Line::You(_))).unwrap_or(0);
+        let steps = self.lines[from..].iter().filter(|l| matches!(l, Line::Step(_))).count();
+        let doing = if self.now_doing.is_empty() { "Thinking".to_string() } else { self.now_doing.trim_end_matches('…').to_string() };
+        let q = if self.queue.is_empty() { String::new() } else { format!("  ·  {} next", self.queue.len()) };
+        if steps > 0 {
+            (format!("Step {steps}  ·  {doing}{q}"), pal().accent)
+        } else {
+            (format!("{doing}{q}"), pal().accent)
+        }
+    }
+
+    /// The label under the cloud.
+    fn chip_row(&mut self, ui: &mut egui::Ui, r: egui::Rect) {
+        let Some((kind, text)) = self.chip() else { return };
+        let p = ui.painter().clone();
+        let cy = r.center().y;
+        let ix = r.left() + 18.0;
+        match kind {
+            1 => {
+                p.circle_filled(egui::pos2(ix, cy), 7.0, GREEN.gamma_multiply(0.18));
+                let st = egui::Stroke::new(1.6, GREEN);
+                p.line_segment([egui::pos2(ix - 3.0, cy + 0.2), egui::pos2(ix - 0.8, cy + 2.5)], st);
+                p.line_segment([egui::pos2(ix - 0.8, cy + 2.5), egui::pos2(ix + 3.2, cy - 2.4)], st);
+            }
+            2 => paint_wave(&p, egui::Rect::from_center_size(egui::pos2(ix, cy), egui::vec2(14.0, 12.0)), &self.levels, ui.input(|i| i.time) as f32, 2),
+            4 => {
+                p.circle_filled(egui::pos2(ix, cy), 3.5, RED);
+            }
+            5 => {
+                let t = ui.input(|i| i.time) as f32;
+                let pts: Vec<egui::Pos2> = (0..=10).map(|k| egui::pos2(ix, cy) + egui::vec2((t * 6.0 + k as f32 * 0.25).cos(), (t * 6.0 + k as f32 * 0.25).sin()) * 5.0).collect();
+                p.add(egui::Shape::line(pts, egui::Stroke::new(1.6, pal().accent)));
+            }
+            3 => {
+                p.circle_filled(egui::pos2(ix, cy), 3.5, pal().accent);
+            }
+            _ => {
+                let lv = self.listener.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0);
+                p.circle_filled(egui::pos2(ix, cy), 3.5 + (lv * 40.0).min(2.0), GREEN);
+            }
+        }
+        let col = match kind {
+            4 => RED,
+            6 => pal().accent,
+            _ => pal().text,
+        };
+        let font = egui::FontId::proportional(13.0);
+        let g = p.layout_no_wrap(text, font, col);
+        let tx = ix + 12.0;
+        p.galley(egui::pos2(tx, cy - g.size().y / 2.0), g, col);
+        // a small square that turns the mic off
+        if kind == 0 || kind == 6 {
+            let br = egui::Rect::from_center_size(egui::pos2(r.right() - 17.0, cy), egui::vec2(22.0, 22.0));
+            let resp = ui.interact(br, egui::Id::new("chip-mute"), egui::Sense::click());
+            p.circle_filled(br.center(), 10.0, if resp.hovered() { pal().tint(40) } else { pal().tint(22) });
+            p.rect_filled(egui::Rect::from_center_size(br.center(), egui::vec2(7.0, 7.0)), 1.5, pal().text);
+            if resp.on_hover_text("Stop listening").clicked() {
+                self.set_mic(false);
+            }
+        }
+    }
+
+    /// The task bar: time ring | voice bars | task and step | Voice/Type | Stop.
+    fn hud_row(&mut self, ui: &mut egui::Ui, r: egui::Rect, form: Form) {
+        let busy = self.sh.busy.load(Ordering::SeqCst);
+        let t = ui.input(|i| i.time) as f32;
+        let p = ui.painter().clone();
+        let cy = r.center().y;
+        let bg = ui.interact(r, egui::Id::new("hud-bg"), egui::Sense::click_and_drag());
+        if bg.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if bg.clicked() && form == Form::Hud {
+            self.view = View::Chat;
+        }
+        // ---- left: elapsed ring while working, the cloud while typing
+        let lc = egui::pos2(r.left() + 40.0, cy);
+        if busy {
+            let secs = self.task_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+            paint_ring(&p, lc, 23.0, secs);
+        } else {
+            let lv = self.listener.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0);
+            paint_cloud(&p, lc, 0.82, 1.0, t, lv, self.mic_on, self.tts.speaking.load(Ordering::Relaxed), !self.mic_on && self.mic_error.is_some());
+        }
+        let ring = ui.interact(egui::Rect::from_center_size(lc, egui::vec2(50.0, 50.0)), egui::Id::new("hud-ring"), egui::Sense::click());
+        if ring.on_hover_text(if self.mic_on { "Listening. Click to mute" } else { "Click to talk" }).clicked() {
+            self.orb_clicked();
+        }
+        // ---- voice bars
+        let speaking = self.tts.speaking.load(Ordering::Relaxed);
+        let mode = if speaking { 2 } else if self.mic_on { 1 } else { 0 };
+        paint_wave(&p, egui::Rect::from_min_max(egui::pos2(r.left() + 74.0, cy - 15.0), egui::pos2(r.left() + 128.0, cy + 15.0)), &self.levels, t, mode);
+
+        // ---- right: Stop (or close), Voice/Type, small icons
+        let icons_x = r.right() - 22.0;
+        let up = egui::Rect::from_center_size(egui::pos2(icons_x, cy - 13.0), egui::vec2(24.0, 24.0));
+        let mn = egui::Rect::from_center_size(egui::pos2(icons_x, cy + 13.0), egui::vec2(24.0, 24.0));
+        let ur = ui.interact(up, egui::Id::new("hud-up"), egui::Sense::click());
+        paint_icon_button(ui, up, &ur, if form == Form::Details { Icon::Down } else { Icon::Up }, false);
+        if ur.on_hover_text(if form == Form::Details { "Hide the steps" } else { "Show the steps" }).clicked() {
+            self.input_open = false;
+            self.view = if form == Form::Details { View::Pill } else { View::Chat };
+        }
+        let mr = ui.interact(mn, egui::Id::new("hud-menu"), egui::Sense::click());
+        paint_icon_button(ui, mn, &mr, Icon::Menu, false);
+        if mr.on_hover_text("Settings").clicked() {
+            self.input_open = false;
+            self.view = View::Settings;
+        }
+        let stop_r = egui::Rect::from_min_size(egui::pos2(icons_x - 22.0 - 66.0, cy - 21.0), egui::vec2(66.0, 28.0));
+        if busy {
+            let resp = ui.interact(stop_r, egui::Id::new("hud-stop"), egui::Sense::click());
+            p.rect_filled(stop_r, 14.0, if resp.hovered() { RED.gamma_multiply(0.9) } else { RED });
+            p.text(stop_r.center(), egui::Align2::CENTER_CENTER, "Stop", egui::FontId::proportional(13.5), Color32::WHITE);
+            p.text(egui::pos2(stop_r.center().x, stop_r.bottom() + 11.0), egui::Align2::CENTER_CENTER, "Esc ×2", egui::FontId::proportional(10.5), pal().muted);
+            if resp.on_hover_text("Stop (or press Esc twice)").clicked() {
+                self.stop();
+            }
+        } else {
+            let cr = egui::Rect::from_center_size(egui::pos2(stop_r.right() - 16.0, cy), egui::vec2(30.0, 30.0));
+            let resp = ui.interact(cr, egui::Id::new("hud-close"), egui::Sense::click());
+            paint_icon_button(ui, cr, &resp, Icon::Close, false);
+            if resp.on_hover_text("Close (Esc)").clicked() {
+                self.input_open = false;
+                self.input.clear();
+                self.view = View::Pill;
+            }
+        }
+        // segmented Voice | Type
+        let seg = egui::Rect::from_min_size(egui::pos2(stop_r.left() - 12.0 - 128.0, cy - 15.0), egui::vec2(128.0, 30.0));
+        p.rect_filled(seg, 15.0, pal().tint(18));
+        p.rect_stroke(seg, 15.0, egui::Stroke::new(1.0, pal().tint(30)), egui::StrokeKind::Inside);
+        let halves = [egui::Rect::from_min_max(seg.min, egui::pos2(seg.center().x, seg.bottom())), egui::Rect::from_min_max(egui::pos2(seg.center().x, seg.top()), seg.max)];
+        for (i, h) in halves.iter().enumerate() {
+            let on = if i == 0 { self.mic_on } else { form == Form::Input };
+            let resp = ui.interact(*h, egui::Id::new(("seg", i)), egui::Sense::click());
+            if on {
+                p.rect_filled(h.shrink(2.5), 13.0, pal().surface);
+                p.rect_stroke(h.shrink(2.5), 13.0, egui::Stroke::new(1.0, pal().border), egui::StrokeKind::Inside);
+            }
+            let col = if on { pal().accent } else { pal().muted };
+            let ic = egui::pos2(h.left() + 17.0, h.center().y);
+            if i == 0 {
+                p.rect_filled(egui::Rect::from_center_size(ic + egui::vec2(0.0, -2.0), egui::vec2(5.0, 8.5)), 2.5, col);
+                let arc: Vec<egui::Pos2> = (0..=8).map(|k| {
+                    let a = std::f32::consts::PI * k as f32 / 8.0;
+                    ic + egui::vec2(-a.cos() * 4.8, a.sin() * 4.8)
+                }).collect();
+                p.add(egui::Shape::line(arc, egui::Stroke::new(1.3, col)));
+            } else {
+                let kb = egui::Rect::from_center_size(ic, egui::vec2(11.0, 8.0));
+                p.rect_stroke(kb, 2.0, egui::Stroke::new(1.3, col), egui::StrokeKind::Inside);
+                p.line_segment([kb.left_bottom() + egui::vec2(3.0, -2.5), kb.right_bottom() + egui::vec2(-3.0, -2.5)], egui::Stroke::new(1.2, col));
+            }
+            p.text(egui::pos2(h.left() + 28.0, h.center().y), egui::Align2::LEFT_CENTER, if i == 0 { "Voice" } else { "Type" }, egui::FontId::proportional(12.5), if on { pal().text } else { pal().muted });
+            if resp.clicked() {
+                if i == 0 {
+                    self.orb_clicked();
+                } else if form == Form::Input {
+                    self.input_open = false;
+                } else {
+                    self.open_input();
+                }
+            }
+        }
+
+        // ---- middle: the task, and a chip with the step
+        let mid = egui::Rect::from_min_max(egui::pos2(r.left() + 142.0, r.top() + 10.0), egui::pos2(seg.left() - 12.0, r.bottom() - 10.0));
+        let w = mid.width();
+        let (cap, cap_c) = self.step_caption();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+            ui.set_width(w);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            if form == Form::Input {
+                let hint = if self.mic_on { "Say it, or type here" } else { "Type a task" };
+                let r = ui.add(egui::TextEdit::singleline(&mut self.input).frame(egui::Frame::NONE).desired_width(w - 2.0).margin(egui::Margin::ZERO).hint_text(RichText::new(hint).size(15.0).color(pal().muted)).font(egui::FontId::proportional(15.0)).text_color(pal().text));
+                paste_menu(&r, &mut self.input);
+                if self.focus_input {
+                    r.request_focus();
+                    self.focus_input = false;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.input_open = false;
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let t = std::mem::take(&mut self.input);
+                    self.input_open = false;
+                    if !t.trim().is_empty() {
+                        self.submit(t);
+                    }
+                }
+            } else {
+                let task = self.lines.iter().rev().find_map(|l| if let Line::You(t) = l { Some(t.clone()) } else { None }).unwrap_or_else(|| "Working".into());
+                ui.add(egui::Label::new(RichText::new(capitalize(&task)).size(14.5).strong().color(pal().text)).truncate().selectable(false));
+            }
+            // step chip
+            let font = egui::FontId::proportional(11.5);
+            let g = ui.painter().layout_no_wrap(cap.clone(), font.clone(), pal().text);
+            let cw = (g.size().x + 28.0).min(w);
+            let (cr, _) = ui.allocate_exact_size(egui::vec2(cw, 20.0), egui::Sense::hover());
+            let pp = ui.painter();
+            pp.rect_filled(cr, 10.0, cap_c.gamma_multiply(0.10));
+            pp.rect_stroke(cr, 10.0, egui::Stroke::new(1.0, cap_c.gamma_multiply(0.30)), egui::StrokeKind::Inside);
+            pp.circle_filled(egui::pos2(cr.left() + 11.0, cr.center().y), 3.0, cap_c);
+            let clip = egui::Rect::from_min_max(egui::pos2(cr.left() + 19.0, cr.top()), egui::pos2(cr.right() - 6.0, cr.bottom()));
+            pp.with_clip_rect(clip).text(egui::pos2(cr.left() + 19.0, cr.center().y), egui::Align2::LEFT_CENTER, cap, font, pal().text);
+        });
+    }
+
+    /// Cards under the task bar: the safety review (Approve / Do it myself /
+    /// Cancel) or a pause for a lock screen or password.
+    fn card_ui(&mut self, ui: &mut egui::Ui, r: egui::Rect, card: &Card) {
+        let p = ui.painter().clone();
+        match card {
+            Card::Approve(q) => {
+                let mut parts = q.splitn(2, ", which ");
+                let what = parts.next().unwrap_or(q).to_string();
+                let effect = parts.next().map(|w| w.to_string()).unwrap_or_else(|| "is hard to undo".into());
+                let verb = if effect.contains("sends") {
+                    "sending"
+                } else if effect.contains("shares") {
+                    "posting"
+                } else if effect.contains("money") {
+                    "paying"
+                } else if effect.contains("deletes") {
+                    "deleting"
+                } else if effect.contains("installed") {
+                    "installing"
+                } else if effect.contains("commits") {
+                    "confirming"
+                } else {
+                    "going ahead"
+                };
+                // shield
+                let sc = egui::pos2(r.left() + 34.0, r.top() + 34.0);
+                let shield = vec![sc + egui::vec2(-11.0, -11.0), sc + egui::vec2(11.0, -11.0), sc + egui::vec2(11.0, 1.0), sc + egui::vec2(0.0, 13.0), sc + egui::vec2(-11.0, 1.0)];
+                p.add(egui::Shape::convex_polygon(shield.clone(), WARN.gamma_multiply(0.18), egui::Stroke::new(1.8, WARN)));
+                p.rect_filled(egui::Rect::from_center_size(sc + egui::vec2(-3.0, -1.0), egui::vec2(2.6, 9.0)), 1.0, WARN);
+                p.rect_filled(egui::Rect::from_center_size(sc + egui::vec2(3.0, -1.0), egui::vec2(2.6, 9.0)), 1.0, WARN);
+                let tx = r.left() + 58.0;
+                let g = p.layout_no_wrap(format!("Review before {verb}"), egui::FontId::proportional(16.5), pal().text);
+                let gw = g.size().x;
+                p.galley(egui::pos2(tx, r.top() + 14.0), g, pal().text);
+                p.text(egui::pos2(tx + gw + 6.0, r.top() + 24.0), egui::Align2::LEFT_CENTER, "·  Paused", egui::FontId::proportional(14.5), pal().muted);
+                let badge = egui::Rect::from_min_size(egui::pos2(tx, r.top() + 38.0), egui::vec2(92.0, 19.0));
+                p.rect_filled(badge, 9.5, WARN.gamma_multiply(0.22));
+                p.text(badge.center(), egui::Align2::CENTER_CENTER, "Safety check", egui::FontId::proportional(11.0), if pal().dark { WARN } else { Color32::from_rgb(150, 92, 10) });
+                // details
+                let view = self.sh.ok_view.lock().unwrap().clone().unwrap_or_default();
+                let mut rows = vec![("Action", capitalize(&what)), ("Effect", capitalize(&effect))];
+                if !view.window.is_empty() {
+                    rows.push(("Window", crate::plan::clip(&view.window, 34)));
+                }
+                let lx = r.left() + 22.0;
+                let mut y = r.top() + 76.0;
+                let right_col = r.right() - 22.0 - 250.0;
+                for (k, v) in rows {
+                    p.circle_filled(egui::pos2(lx + 2.0, y + 8.0), 2.2, pal().muted);
+                    let kg = p.layout_no_wrap(format!("{k}:"), egui::FontId::proportional(13.0), pal().muted);
+                    let kw = kg.size().x;
+                    p.galley(egui::pos2(lx + 12.0, y), kg, pal().muted);
+                    p.with_clip_rect(egui::Rect::from_min_max(egui::pos2(lx, y - 2.0), egui::pos2(right_col - 12.0, y + 20.0))).text(egui::pos2(lx + 18.0 + kw, y), egui::Align2::LEFT_TOP, v, egui::FontId::proportional(13.5), pal().text);
+                    y += 24.0;
+                }
+                // what would be pressed
+                let pr = egui::Rect::from_min_size(egui::pos2(right_col, r.top() + 16.0), egui::vec2(250.0, 124.0));
+                p.rect_filled(pr, 12.0, pal().tint(14));
+                p.rect_stroke(pr, 12.0, egui::Stroke::new(1.0, pal().border), egui::StrokeKind::Inside);
+                p.text(egui::pos2(pr.center().x, pr.top() + 13.0), egui::Align2::CENTER_CENTER, "What I'd press", egui::FontId::proportional(11.5), pal().muted);
+                let img_r = egui::Rect::from_min_max(egui::pos2(pr.left() + 8.0, pr.top() + 26.0), egui::pos2(pr.right() - 8.0, pr.bottom() - 8.0));
+                if let Some((w, h, px, (tx0, ty0))) = view.shot.as_ref() {
+                    let key = (*w as usize) ^ (px.len() << 3) ^ px.iter().step_by(997).map(|b| *b as usize).sum::<usize>();
+                    if self.preview.as_ref().map(|(_, k)| *k) != Some(key) {
+                        let img = egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], px);
+                        self.preview = Some((ui.ctx().load_texture("ok-preview", img, egui::TextureOptions::LINEAR), key));
+                    }
+                    if let Some((tex, _)) = &self.preview {
+                        let sc = (img_r.width() / *w as f32).min(img_r.height() / *h as f32);
+                        let ir = egui::Rect::from_center_size(img_r.center(), egui::vec2(*w as f32 * sc, *h as f32 * sc));
+                        p.image(tex.id(), ir, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        let tp = ir.min + egui::vec2(*tx0 as f32 * sc, *ty0 as f32 * sc);
+                        let hr = egui::Rect::from_center_size(tp, egui::vec2(72.0 * sc, 32.0 * sc)).intersect(ir);
+                        // dashed amber box around the target
+                        let pts = [hr.left_top(), hr.right_top(), hr.right_bottom(), hr.left_bottom(), hr.left_top()];
+                        for seg in pts.windows(2) {
+                            p.extend(egui::Shape::dashed_line(seg, egui::Stroke::new(1.6, WARN), 4.0, 3.0));
+                        }
+                    }
+                } else {
+                    p.text(img_r.center(), egui::Align2::CENTER_CENTER, "No picture", egui::FontId::proportional(12.0), pal().muted);
+                }
+                // buttons
+                let by = r.bottom() - 18.0 - 34.0;
+                let bw = (r.width() - 44.0 - 20.0) / 3.0;
+                let labels = [("Approve  (Enter)", GREEN, Color32::WHITE), ("Do it myself", pal().tint(26), pal().text), ("Cancel  (Esc)", RED, Color32::WHITE)];
+                let mut pick = None;
+                for (i, (l, fill, fg)) in labels.iter().enumerate() {
+                    let br = egui::Rect::from_min_size(egui::pos2(r.left() + 22.0 + i as f32 * (bw + 10.0), by), egui::vec2(bw, 34.0));
+                    let resp = ui.interact(br, egui::Id::new(("rev", i)), egui::Sense::click());
+                    p.rect_filled(br, 10.0, if resp.hovered() { fill.gamma_multiply(0.88) } else { *fill });
+                    p.text(br.center(), egui::Align2::CENTER_CENTER, *l, egui::FontId::proportional(14.0), *fg);
+                    if resp.clicked() {
+                        pick = Some(i);
+                    }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.input_open {
+                    pick = Some(0);
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.input_open {
+                    pick = Some(2);
+                }
+                match pick {
+                    Some(0) => *self.sh.ok_answer.lock().unwrap() = Some(true),
+                    Some(1) => {
+                        *self.sh.ok_answer.lock().unwrap() = Some(false);
+                        self.stop();
+                        self.lines.push(Line::Nuvra("Okay, that part is yours. I stopped here.".into()));
+                    }
+                    Some(_) => *self.sh.ok_answer.lock().unwrap() = Some(false),
+                    None => {}
+                }
+            }
+            Card::Waiting(st) => {
+                let lock = st.contains("unlock");
+                let c = egui::pos2(r.left() + 36.0, r.center().y);
+                p.circle_filled(c, 17.0, WARN.gamma_multiply(0.18));
+                p.circle_stroke(c, 17.0, egui::Stroke::new(1.6, WARN));
+                p.rect_filled(egui::Rect::from_center_size(c + egui::vec2(-3.5, 0.0), egui::vec2(3.0, 11.0)), 1.0, WARN);
+                p.rect_filled(egui::Rect::from_center_size(c + egui::vec2(3.5, 0.0), egui::vec2(3.0, 11.0)), 1.0, WARN);
+                let tx = r.left() + 66.0;
+                p.text(egui::pos2(tx, r.top() + 30.0), egui::Align2::LEFT_CENTER, if lock { "Paused  ·  Screen locked" } else { "Paused  ·  Password prompt" }, egui::FontId::proportional(15.5), pal().text);
+                p.text(egui::pos2(tx, r.top() + 56.0), egui::Align2::LEFT_CENTER, if lock { "Nothing is touched while it's locked. I'll carry on after you unlock." } else { "That part is yours. I'll carry on once it's closed." }, egui::FontId::proportional(13.0), pal().muted);
+                let br = egui::Rect::from_min_size(egui::pos2(r.right() - 22.0 - 96.0, r.center().y - 16.0), egui::vec2(96.0, 32.0));
+                let resp = ui.interact(br, egui::Id::new("wait-stop"), egui::Sense::click());
+                p.rect_filled(br, 10.0, pal().tint(if resp.hovered() { 36 } else { 24 }));
+                p.text(br.center(), egui::Align2::CENTER_CENTER, "Stop task", egui::FontId::proportional(13.5), pal().text);
+                if resp.clicked() {
+                    self.stop();
+                }
+            }
+        }
+    }
+
+    fn orb_clicked(&mut self) {
+        if self.mic_on {
+            self.set_mic(false);
+            return;
+        }
+        if stt::ready(&self.s.stt_dir()).is_err() && !self.dl_running {
+            self.start_voice_download(false);
+            return;
+        }
+        self.s.voice_enabled = true;
+        self.set_mic(true);
+    }
+
+    /// Fetch the one missing voice file (the speech model) and turn the mic on.
+    fn start_voice_download(&mut self, with_piper: bool) {
+        self.dl_running = true;
+        *self.dl.lock().unwrap() = models::Progress::default();
+        let s = self.s.clone();
+        let p = self.dl.clone();
+        let tx = self.bg_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (ctx2, stop2) = (ctx.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop2.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(200));
+                    ctx2.request_repaint();
+                }
+            });
+            let r = models::download(&s, with_piper, p).map_err(|e| e.to_string());
+            stop.store(true, Ordering::Relaxed);
+            let _ = tx.send(Bg::VoiceReady(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Details: what you asked and the steps Nuvra took, as a checklist.
+    fn chat_view(&mut self, ui: &mut egui::Ui) {
+        let busy = self.sh.busy.load(Ordering::SeqCst);
+        let line = |ui: &mut egui::Ui| {
+            let r = ui.available_rect_before_wrap();
+            ui.painter().hline(r.left() + 4.0..=r.right() - 4.0, r.top(), egui::Stroke::new(1.0, pal().border));
+        };
+        egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 14, top: 2, bottom: 10 }).show(ui, |ui| {
+            line(ui);
+            ui.add_space(8.0);
+            if self.lines.is_empty() && self.queue.is_empty() {
+                let mut pick = None;
+                ui.label(RichText::new("Nothing yet. Try saying").size(12.0).color(pal().muted));
+                ui.add_space(2.0);
+                for ex in ["Open YouTube and search lo-fi music", "Open my Downloads folder", "Open Firefox and go to github.com", "Turn the volume up"] {
+                    if ui.add(egui::Button::new(RichText::new(ex).color(pal().text)).fill(pal().surface).stroke(egui::Stroke::new(1.0, pal().border)).corner_radius(14.0)).clicked() {
+                        pick = Some(ex.to_string());
+                    }
+                }
+                if let Some(p) = pick {
+                    self.submit(p);
+                }
+                return;
+            }
+            let t = ui.input(|i| i.time) as f32;
+            let last_step = self.lines.iter().rposition(|l| matches!(l, Line::Step(_)));
+            let last_you = self.lines.iter().rposition(|l| matches!(l, Line::You(_)));
+            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for (i, l) in self.lines.iter().enumerate() {
+                    match l {
+                        Line::You(t) => {
+                            if i > 0 {
+                                ui.add_space(6.0);
+                            }
+                            ui.add(egui::Label::new(RichText::new(t).size(15.0).strong().color(pal().text)).wrap());
+                        }
+                        Line::Nuvra(t) => {
+                            ui.horizontal_top(|ui| {
+                                ui.add_space(22.0);
+                                ui.add(egui::Label::new(RichText::new(t).size(14.0).color(lerp_c(pal().text, pal().muted, 0.35))).wrap());
+                            });
+                        }
+                        Line::Step(s) => {
+                            // the newest step of the running task is "in progress"; the rest are done
+                            let current = busy && Some(i) == last_step && last_step > last_you;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), egui::Sense::hover());
+                                let c = r.center();
+                                let p = ui.painter();
+                                if current {
+                                    p.circle_stroke(c, 6.0, egui::Stroke::new(1.5, pal().accent.gamma_multiply(0.3)));
+                                    let a0 = t * 6.0;
+                                    let pts: Vec<egui::Pos2> = (0..=10).map(|k| c + egui::vec2((a0 + k as f32 * 0.22).cos(), (a0 + k as f32 * 0.22).sin()) * 6.0).collect();
+                                    p.add(egui::Shape::line(pts, egui::Stroke::new(1.8, pal().accent)));
+                                } else if s.starts_with("Stopped") || s.starts_with("Paused") {
+                                    p.circle_filled(c, 6.5, pal().tint(20));
+                                    p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(5.0, 5.0)), 1.0, pal().muted);
+                                } else {
+                                    p.circle_filled(c, 6.5, GREEN.gamma_multiply(0.16));
+                                    let st = egui::Stroke::new(1.6, GREEN);
+                                    p.line_segment([c + egui::vec2(-3.0, 0.2), c + egui::vec2(-0.8, 2.5)], st);
+                                    p.line_segment([c + egui::vec2(-0.8, 2.5), c + egui::vec2(3.2, -2.4)], st);
+                                }
+                                ui.add(egui::Label::new(RichText::new(s).size(13.5).color(if current { pal().text } else { pal().muted })).truncate());
+                            });
+                        }
+                        Line::Err(t) => {
+                            ui.horizontal_top(|ui| {
+                                ui.add_space(22.0);
+                                ui.add(egui::Label::new(RichText::new(t).size(14.0).color(RED)).wrap());
+                            });
+                        }
+                    }
+                }
+                for q in &self.queue {
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.label(RichText::new(format!("Up next: {q}")).size(13.0).color(pal().accent));
+                    });
+                }
+                ui.add_space(4.0);
+            });
+        });
+    }
+
+    /// Resize the window to `want` (without margins), keeping its top edge
+    /// and its centre where they are, so shapes grow down and out from the cloud.
+    fn fit_window(&mut self, ctx: &egui::Context, want: egui::Vec2) {
+        if (want - self.applied).length() < 0.5 {
+            return;
+        }
+        let m = margin();
+        let size = want + egui::vec2(2.0 * m, 2.0 * m);
+        if let Some(o) = ctx.input(|i| i.viewport().outer_rect) {
+            let x = o.center().x - size.x / 2.0;
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x.max(0.0), o.top().max(0.0))));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        self.applied = want;
+    }
+
+    /// Header for Settings: the cloud, the name and state, and a close button.
+    fn settings_header(&mut self, ui: &mut egui::Ui, r: egui::Rect) {
+        let bg = ui.interact(r, egui::Id::new("set-drag"), egui::Sense::click_and_drag());
+        if bg.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let p = ui.painter().clone();
+        let t = ui.input(|i| i.time) as f32;
+        paint_cloud(&p, egui::pos2(r.left() + 40.0, r.center().y + 2.0), 0.78, 1.0, t, 0.0, false, false, false);
+        p.text(egui::pos2(r.left() + 72.0, r.center().y - 9.0), egui::Align2::LEFT_CENTER, "Nuvra", egui::FontId::proportional(17.0), pal().text);
+        let busy = self.sh.busy.load(Ordering::SeqCst);
+        let (st, col) = if busy { ("Working", pal().accent) } else if self.mic_on { ("Listening", GREEN) } else { ("Ready", pal().muted) };
+        p.circle_filled(egui::pos2(r.left() + 76.0, r.center().y + 12.0), 3.5, col);
+        p.text(egui::pos2(r.left() + 85.0, r.center().y + 12.0), egui::Align2::LEFT_CENTER, format!("{st}  ·  Control center"), egui::FontId::proportional(12.5), pal().muted);
+        let br = egui::Rect::from_center_size(egui::pos2(r.right() - 28.0, r.center().y), egui::vec2(30.0, 30.0));
+        let resp = ui.interact(br, egui::Id::new("set-close"), egui::Sense::click());
+        paint_icon_button(ui, br, &resp, Icon::Close, false);
+        if resp.on_hover_text("Close").clicked() {
+            self.view = View::Pill;
+        }
+        p.hline(r.left() + 18.0..=r.right() - 18.0, r.bottom() - 1.0, egui::Stroke::new(1.0, pal().border));
+    }
+
+    fn settings_view(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 4)).show(ui, |ui| {
+            let (track, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
+            ui.painter().rect_filled(track, 10.0, pal().tint(16));
+            ui.painter().rect_stroke(track, 10.0, egui::Stroke::new(1.0, pal().border), egui::StrokeKind::Inside);
+            let tabs = [(Tab::Models, "Models"), (Tab::Keys, "Keys"), (Tab::Voice, "Voice"), (Tab::Behavior, "Behavior"), (Tab::Theme, "Theme"), (Tab::Usage, "Usage")];
+            let w = track.width() / tabs.len() as f32;
+            for (i, (tb, n)) in tabs.into_iter().enumerate() {
+                let r = egui::Rect::from_min_size(egui::pos2(track.left() + i as f32 * w, track.top()), egui::vec2(w, 32.0)).shrink(3.0);
+                let sel = self.tab == tb;
+                let resp = ui.interact(r, egui::Id::new(("tab", i)), egui::Sense::click());
+                if sel {
+                    ui.painter().rect_filled(r, 8.0, pal().accent.gamma_multiply(if pal().dark { 0.35 } else { 0.14 }));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r, 8.0, pal().tint(14));
+                }
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, n, egui::FontId::proportional(13.0), if sel { pal().text } else { pal().muted });
+                if resp.clicked() {
+                    self.tab = tb;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let mut save = false;
+        egui::Panel::bottom("save").frame(egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 14, top: 8, bottom: 12 })).show_separator_line(false).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Save").strong().color(Color32::WHITE)).fill(pal().accent).min_size(egui::vec2(90.0, 32.0))).clicked() {
+                    save = true;
+                }
+                if let Some((n, t)) = &self.notice {
+                    if t.elapsed() < Duration::from_secs(6) {
+                        ui.label(RichText::new(n).weak());
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Quit Nuvra").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    let (tm, td, _, _) = crate::usage::snapshot();
+                    ui.label(RichText::new(format!("v{}  ·  today ${:.4}", env!("CARGO_PKG_VERSION"), tm.cost + td.cost)).color(pal().muted).small());
+                });
+            });
+            ui.add_space(4.0);
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 4))).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
+                Tab::Models => self.tab_models(ui),
+                Tab::Keys => self.tab_keys(ui),
+                Tab::Voice => card(ui, "Voice", "Speech recognition and the voice run on this computer, English only.", |ui| self.tab_voice(ui)),
+                Tab::Behavior => card(ui, "Behavior", "Hotkey, spending cap and safety.", |ui| self.tab_behavior(ui)),
+                Tab::Theme => self.tab_theme(ui),
+                Tab::Usage => card(ui, "Usage and prices", "Fill in prices so the cost meter and daily cap are accurate.", |ui| self.tab_usage(ui)),
+            });
+        });
+        if save {
+            self.save_settings();
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let mut msg = String::from("Saved");
+        if let Err(e) = self.s.save() {
+            msg = format!("Couldn't save settings: {e}");
+        }
+        if let Err(e) = self.ks.save() {
+            msg = format!("Couldn't save keys: {}", keys::redact(&e.to_string()));
+        }
+        keys::set_global(self.ks.clone());
+        self.register_hotkey();
+        self.tts = Tts::new(self.s.tts_engine, self.s.piper_voice.clone(), self.s.tts_rate);
+        self.notice = Some((msg, Instant::now()));
+    }
+
+    fn model_picker(&mut self, ui: &mut egui::Ui, which: &str) {
+        let providers: Vec<(String, String)> = self.s.providers.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        let mref: &mut ModelRef = if which == "main" { &mut self.s.main } else { &mut self.s.decision };
+        let mut fetch = None;
+        egui::Grid::new(format!("mp{which}")).num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("Provider");
+            let cur = providers.iter().find(|p| p.0 == mref.provider).map(|p| p.1.clone()).unwrap_or(mref.provider.clone());
+            egui::ComboBox::from_id_salt(format!("prov{which}")).selected_text(cur).width(230.0).show_ui(ui, |ui| {
+                for (id, name) in &providers {
+                    ui.selectable_value(&mut mref.provider, id.clone(), name);
+                }
+            });
+            ui.end_row();
+            ui.label("Model");
+            ui.horizontal(|ui| {
+                { let r = ui.add(egui::TextEdit::singleline(&mut mref.model).desired_width(150.0).margin(egui::vec2(8.0, 6.0))); paste_menu(&r, &mut mref.model); }
+                let mut list: Vec<String> = self.s.providers.iter().find(|p| p.id == mref.provider).map(|p| p.models.clone()).unwrap_or_default();
+                if let Some(c) = self.models_cache.get(&mref.provider) {
+                    for m in c {
+                        if !list.contains(m) {
+                            list.push(m.clone());
+                        }
+                    }
+                }
+                egui::ComboBox::from_id_salt(format!("ml{which}")).selected_text("List").width(60.0).height(320.0).show_ui(ui, |ui| {
+                    for m in list {
+                        if ui.selectable_label(mref.model == m, &m).clicked() {
+                            mref.model = m.clone();
+                        }
+                    }
+                });
+                if ui.button("Refresh").on_hover_text("Ask the provider which models it offers").clicked() {
+                    fetch = Some(mref.provider.clone());
+                }
+            });
+            ui.end_row();
+        });
+        if let Some(pid) = fetch {
+            if let Some(p) = self.s.provider(&pid).cloned() {
+                let tx = self.bg_tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let r = crate::providers::fetch_models(&p).map_err(|e| keys::redact(&e.to_string()));
+                    let _ = tx.send(Bg::Models(p.id.clone(), r));
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    fn tab_models(&mut self, ui: &mut egui::Ui) {
+        card(ui, "Main model", "Plans the steps. Called once per plan, not once per click.", |ui| self.model_picker(ui, "main"));
+        card(ui, "Decision model", "Checks each step and finds buttons for a fraction of the cost. Off means the main model does everything.", |ui| {
+            egui::ComboBox::from_id_salt("dk").selected_text(self.s.decision_kind.label()).width(ui.available_width().min(300.0)).show_ui(ui, |ui| {
+                for k in DecisionKind::ALL {
+                    ui.selectable_value(&mut self.s.decision_kind, k, k.label());
+                }
+            });
+            if self.s.decision_kind != DecisionKind::Off {
+                self.model_picker(ui, "decision");
+                ui.checkbox(&mut self.s.use_router, "Answer plain questions without looking at the screen");
+                ui.checkbox(&mut self.s.decision_grounding, "Let it find things on screen when nothing is labelled");
+            }
+        });
+        card(ui, "Action speed", "How fast the cursor moves and types.", |ui| {
+            ui.horizontal(|ui| {
+                for sp in [ActionSpeed::Deliberate, ActionSpeed::Balanced, ActionSpeed::Fast] {
+                    let sel = self.s.action_speed == sp;
+                    if ui.add(egui::Button::new(RichText::new(sp.label()).color(if sel { Color32::WHITE } else { pal().text })).fill(if sel { pal().accent } else { pal().surface2 })).clicked() {
+                        self.s.action_speed = sp;
+                    }
+                }
+            });
+        });
+        card(ui, "Custom instructions", "Nuvra follows these on every task.", |ui| {
+            { let r = ui.add(egui::TextEdit::multiline(&mut self.s.custom_instructions).desired_rows(4).desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)).hint_text("e.g. Use Brave for browsing. Keep replies short.")); paste_menu(&r, &mut self.s.custom_instructions); }
+        });
+    }
+
+    fn tab_keys(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Paste one or more keys per provider (Ctrl+V or right-click). Nuvra rotates through them and rests a key that hits a limit. Keys stay on this computer and never go in the log.").color(pal().muted).small());
+        ui.add_space(6.0);
+        let mut remove_provider = None;
+        let n = self.s.providers.len();
+        for i in 0..n {
+            let pid = self.s.providers[i].id.clone();
+            let count = self.ks.providers.get(&pid).map(|v| v.iter().filter(|k| k.enabled).count()).unwrap_or(0);
+            let title = format!("{}  {}", self.s.providers[i].name, if count > 0 { format!("({count} key{})", if count > 1 { "s" } else { "" }) } else { String::new() });
+            egui::Frame::new().fill(pal().surface).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt(format!("p{pid}")).default_open(i == 0 || count > 0).show(ui, |ui| {
+                let p: &mut Provider = &mut self.s.providers[i];
+                egui::Grid::new(format!("pg{pid}")).num_columns(2).show(ui, |ui| {
+                    ui.label("Base URL");
+                    { let r = ui.add(egui::TextEdit::singleline(&mut p.base_url).desired_width(260.0)); paste_menu(&r, &mut p.base_url); }
+                    ui.end_row();
+                    ui.label("Format");
+                    egui::ComboBox::from_id_salt(format!("w{pid}")).selected_text(p.wire.label()).show_ui(ui, |ui| {
+                        for w in [Wire::OpenAi, Wire::Anthropic, Wire::Gemini] {
+                            ui.selectable_value(&mut p.wire, w, w.label());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Decisions URL");
+                    { let r = ui.add(egui::TextEdit::singleline(&mut p.decisions_url).desired_width(260.0).hint_text("optional")); paste_menu(&r, &mut p.decisions_url); }
+                    ui.end_row();
+                    ui.label("Needs a key");
+                    ui.checkbox(&mut p.needs_key, "");
+                    ui.end_row();
+                });
+                let entries = self.ks.providers.entry(pid.clone()).or_default();
+                let mut del = None;
+                for (k, e) in entries.iter_mut().enumerate() {
+                    if e.label == "env" {
+                        ui.label(RichText::new(format!("{} from environment variable", keys::masked(&e.key))).weak());
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut e.enabled, "");
+                        let shown = self.show_key == Some((pid.clone(), k));
+                        ui.monospace(if shown { e.key.clone() } else { keys::masked(&e.key) });
+                        if !e.label.is_empty() {
+                            ui.label(RichText::new(&e.label).weak());
+                        }
+                        if ui.small_button(if shown { "Hide" } else { "Show" }).clicked() {
+                            self.show_key = if shown { None } else { Some((pid.clone(), k)) };
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            del = Some(k);
+                        }
+                    });
+                }
+                if let Some(k) = del {
+                    entries.remove(k);
+                }
+                let nk = self.new_key.entry(pid.clone()).or_default();
+                ui.horizontal(|ui| {
+                    let kf = ui.add(egui::TextEdit::singleline(&mut nk.0).password(true).desired_width(170.0).margin(egui::vec2(8.0, 6.0)).hint_text("Paste API key"));
+                    paste_menu(&kf, &mut nk.0);
+                    { let r = ui.add(egui::TextEdit::singleline(&mut nk.1).desired_width(70.0).margin(egui::vec2(8.0, 6.0)).hint_text("label")); paste_menu(&r, &mut nk.1); }
+                    if ui.add(egui::Button::new(RichText::new("Add key").color(Color32::WHITE)).fill(pal().accent)).clicked() && !nk.0.trim().is_empty() {
+                        entries.push(KeyEntry::new(nk.0.trim().to_string(), nk.1.trim().to_string()));
+                        nk.0.clear();
+                        nk.1.clear();
+                    }
+                });
+                if !crate::providers::presets().iter().any(|q| q.id == pid) && ui.small_button("Delete this provider").clicked() {
+                    remove_provider = Some(i);
+                }
+            });
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(i) = remove_provider {
+            self.s.providers.remove(i);
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            { let r = ui.add(egui::TextEdit::singleline(&mut self.new_provider).desired_width(160.0).hint_text("name")); paste_menu(&r, &mut self.new_provider); }
+            if ui.button("Add OpenAI-compatible provider").clicked() && !self.new_provider.trim().is_empty() {
+                let name = self.new_provider.trim().to_string();
+                let id: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+                self.s.providers.push(Provider { id, name, wire: Wire::OpenAi, base_url: "https://".into(), decisions_url: String::new(), headers: vec![], models: vec![], needs_key: true });
+                self.new_provider.clear();
+            }
+        });
+    }
+
+    fn tab_voice(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.s.voice_enabled, "Listen with the microphone (English, runs on this computer)");
+        ui.checkbox(&mut self.s.speak_replies, "Speak progress and replies out loud");
+        ui.horizontal(|ui| {
+            ui.label("Voice");
+            egui::ComboBox::from_id_salt("tts").selected_text(match self.s.tts_engine {
+                TtsEngine::Piper => "Natural voice (extra 60 MB download)",
+                TtsEngine::System => "System voice (no download)",
+                TtsEngine::Off => "Off",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.s.tts_engine, TtsEngine::System, "System voice (no download)");
+                ui.selectable_value(&mut self.s.tts_engine, TtsEngine::Piper, "Natural voice (extra 60 MB download)");
+                ui.selectable_value(&mut self.s.tts_engine, TtsEngine::Off, "Off");
+            });
+        });
+        if self.s.tts_engine == TtsEngine::Piper {
+            ui.horizontal(|ui| {
+                ui.label("Piper voice");
+                ui.text_edit_singleline(&mut self.s.piper_voice);
+            });
+        }
+        ui.add(egui::Slider::new(&mut self.s.tts_rate, 0.6..=1.8).text("speaking speed"));
+        ui.add_space(8.0);
+        ui.heading("Voice files");
+        let with_piper = self.s.tts_engine == TtsEngine::Piper;
+        for it in models::items(&self.s, with_piper) {
+            let ok = (it.done)(&self.s);
+            ui.label(format!("{} {}", if ok { "[ready]" } else { "[missing]" }, it.what));
+        }
+        ui.label(RichText::new(format!("Stored in {}", models::voice_dir().display())).weak().small());
+        if self.dl_running {
+            let p = self.dl.lock().unwrap().clone();
+            let frac = if p.total > 0 { p.got as f32 / p.total as f32 } else { 0.0 };
+            ui.label(&p.label);
+            ui.add(egui::ProgressBar::new(frac).show_percentage());
+        } else if !models::all_present(&self.s, with_piper) && ui.button(if with_piper { "Download the speech model and natural voice" } else { "Download the speech model (one file, about 40 MB)" }).clicked() {
+            self.start_voice_download(with_piper);
+        }
+        if let Some(e) = &self.mic_error {
+            ui.label(RichText::new(format!("Microphone: {e}")).color(WARN));
+        }
+    }
+
+    fn tab_behavior(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("beh").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("Hotkey");
+            ui.text_edit_singleline(&mut self.s.hotkey);
+            ui.end_row();
+            ui.label("Daily spending cap (USD, 0 = none)");
+            ui.add(egui::DragValue::new(&mut self.s.daily_budget_usd).speed(0.05).range(0.0..=1000.0));
+            ui.end_row();
+            ui.label("Max steps per task");
+            ui.add(egui::DragValue::new(&mut self.s.max_steps).range(3..=200));
+            ui.end_row();
+            ui.label("Max reply tokens");
+            ui.add(egui::DragValue::new(&mut self.s.max_tokens).range(200..=8000));
+            ui.end_row();
+            ui.label("Screenshot width");
+            ui.add(egui::Slider::new(&mut self.s.screenshot_max_width, 640..=1920));
+            ui.end_row();
+            ui.label("JPEG quality");
+            ui.add(egui::Slider::new(&mut self.s.jpeg_quality, 30..=90));
+            ui.end_row();
+        });
+        if let Some(e) = &self.hotkey_err {
+            ui.label(RichText::new(e).color(WARN));
+        }
+        ui.checkbox(&mut self.s.confirm_risky, "Ask before sending, paying, deleting or other hard-to-undo steps");
+        ui.checkbox(&mut self.s.use_accessibility, "Read buttons and fields from the screen (fewer screenshots, cheaper)");
+        ui.checkbox(&mut self.s.screenshot_only_when_needed, "Send screenshots only when needed");
+        ui.checkbox(&mut self.s.allow_shell, "Allow terminal commands");
+        if self.s.allow_shell {
+            ui.checkbox(&mut self.s.shell_without_asking, "Run harmless terminal commands without asking");
+        }
+        ui.checkbox(&mut self.s.stream, "Start acting while the plan is still arriving");
+        if ui.checkbox(&mut self.overlay_on, "Show Nuvra's own pointer where it clicks").changed() {
+            crate::cursor::set_enabled(self.overlay_on);
+        }
+        {
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Press Esc twice quickly to stop Nuvra at any time. Moving your mouse or typing pauses it until you stop.").weak());
+    }
+
+    /// Theme picker: each theme as a small preview of the cloud and the task bar.
+    fn tab_theme(&mut self, ui: &mut egui::Ui) {
+        card(ui, "Theme", "Colours only; everything stays where it is. Cloud is the default.", |ui| {
+            let t = ui.input(|i| i.time) as f32;
+            let cur = THEME.load(Ordering::Relaxed);
+            let mut pick = None;
+            for (i, th) in PALS.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 70.0), egui::Sense::click());
+                let p = ui.painter();
+                // preview drawn in that theme's own colours
+                THEME.store(i, Ordering::Relaxed);
+                let sel = cur == i;
+                p.rect_filled(r, 12.0, if th.dark { Color32::from_rgb(52, 58, 78) } else { Color32::from_rgb(226, 232, 244) });
+                let bar = egui::Rect::from_min_size(egui::pos2(r.left() + 76.0, r.top() + 14.0), egui::vec2(r.width() - 200.0, 42.0));
+                paint_body(p, bar, 21.0);
+                paint_cloud(p, egui::pos2(r.left() + 40.0, r.center().y), 0.72, 1.0, t, 0.0, false, false, false);
+                p.circle_filled(egui::pos2(bar.left() + 20.0, bar.center().y), 4.0, th.accent);
+                p.text(egui::pos2(bar.left() + 32.0, bar.center().y - 7.0), egui::Align2::LEFT_CENTER, "Clicking OK", egui::FontId::proportional(13.0), th.text);
+                p.text(egui::pos2(bar.left() + 32.0, bar.center().y + 9.0), egui::Align2::LEFT_CENTER, "Step 2", egui::FontId::proportional(11.0), th.muted);
+                THEME.store(cur, Ordering::Relaxed);
+                p.text(egui::pos2(r.right() - 112.0, r.center().y), egui::Align2::LEFT_CENTER, th.label, egui::FontId::proportional(13.5), if th.dark { Color32::from_rgb(232, 236, 248) } else { Color32::from_rgb(30, 36, 52) });
+                if sel {
+                    p.rect_stroke(r, 12.0, egui::Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
+                } else if resp.hovered() {
+                    p.rect_stroke(r, 12.0, egui::Stroke::new(1.0, pal().border), egui::StrokeKind::Inside);
+                }
+                if resp.clicked() {
+                    pick = Some(i);
+                }
+                ui.add_space(4.0);
+            }
+            if let Some(i) = pick {
+                self.s.theme = PALS[i].name.to_string();
+                set_theme(&self.s.theme);
+                style(ui.ctx());
+            }
+            ui.add_space(4.0);
+            ui.checkbox(&mut self.s.glass, "See-through glass (takes effect next start)");
+            ui.label(RichText::new("Press Save to keep your choice.").color(pal().muted).small());
+        });
+    }
+
+    fn tab_usage(&mut self, ui: &mut egui::Ui) {
+        let (tm, td, km, kd) = crate::usage::snapshot();
+        egui::Grid::new("use").num_columns(5).striped(true).show(ui, |ui| {
+            for h in ["", "calls", "input tok", "output tok", "cost"] {
+                ui.label(RichText::new(h).strong());
+            }
+            ui.end_row();
+            for (n, u) in [("Today, main", &tm), ("Today, decision", &td), ("Last task, main", &km), ("Last task, decision", &kd)] {
+                ui.label(n);
+                ui.label(u.calls.to_string());
+                ui.label(u.input.to_string());
+                ui.label(u.output.to_string());
+                ui.label(format!("${:.4}", u.cost));
+                ui.end_row();
+            }
+        });
+        ui.add_space(8.0);
+        ui.heading("Prices (USD per million tokens)");
+        ui.label(RichText::new("Used for the cost meter and the daily cap. Check your provider's page and fill these in.").weak());
+        let mut del = None;
+        egui::Grid::new("prices").num_columns(5).show(ui, |ui| {
+            for h in ["model", "input", "output", "cached input", ""] {
+                ui.label(RichText::new(h).strong());
+            }
+            ui.end_row();
+            for (i, p) in self.s.prices.iter_mut().enumerate() {
+                { let r = ui.add(egui::TextEdit::singleline(&mut p.model).desired_width(150.0)); paste_menu(&r, &mut p.model); }
+                ui.add(egui::DragValue::new(&mut p.input).speed(0.01).range(0.0..=200.0));
+                ui.add(egui::DragValue::new(&mut p.output).speed(0.01).range(0.0..=400.0));
+                ui.add(egui::DragValue::new(&mut p.cached).speed(0.01).range(0.0..=200.0));
+                if ui.small_button("x").clicked() {
+                    del = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = del {
+            self.s.prices.remove(i);
+        }
+        if ui.button("Add price").clicked() {
+            self.s.prices.push(Price { model: self.s.main.model.clone(), input: 0.0, output: 0.0, cached: 0.0 });
+        }
+        ui.add_space(8.0);
+        ui.collapsing("Recent log", |ui| {
+            for l in crate::log::recent(60) {
+                ui.label(RichText::new(l).small().monospace());
+            }
+        });
+    }
+
+}
+
+const ECHO_TAIL_MS: u64 = 900;
+
+const FILLER: &[&str] = &[
+    "um", "uh", "umm", "hmm", "hm", "mm", "ah", "oh", "er", "the", "a", "an", "and", "but", "so", "or", "yeah", "yes", "no", "ok", "okay",
+    "huh", "them", "they", "this", "that", "it", "i", "you", "he", "she", "we", "hello", "hi", "hey", "right", "well", "like", "just",
+    "is", "to", "of", "in", "on", "nope", "yep", "mhm", "wow", "cool", "nice", "thanks", "thank", "sorry", "what", "one", "now",
+];
+
+const VERBS: &[&str] = &[
+    "open", "close", "go", "search", "google", "find", "look", "click", "press", "type", "write", "send", "play", "pause", "stop",
+    "show", "turn", "scroll", "switch", "start", "launch", "run", "take", "make", "create", "save", "delete", "copy", "paste", "move",
+    "download", "upload", "read", "check", "set", "change", "mute", "unmute", "add", "remove", "reply", "compose", "email", "message",
+    "book", "order", "buy", "tell", "explain", "summarize", "summarise", "translate", "put", "select", "minimize", "maximize",
+    "restart", "install", "navigate", "visit", "watch", "listen", "record", "zoom", "refresh", "reload", "fill", "sign", "log",
+    "rename", "sort", "help", "bring", "get", "lower", "raise", "increase", "decrease", "skip", "next", "previous", "back", "forward",
+    "draft", "schedule", "remind", "note", "list", "count", "calculate", "compare", "organize", "clean", "empty", "share", "print",
+];
+
+const ASKS: &[&str] = &["can", "could", "would", "will", "please", "what", "what's", "whats", "how", "why", "when", "where", "who", "which", "is", "are", "do", "does", "i", "let's", "lets"];
+
+/// Decide whether a finished voice phrase is a request for Nuvra. Returns the
+/// text to act on, or None for mumbles, single stray words and chatter.
+fn heard(text: &str, conf: f32, pending: bool, busy: bool) -> Option<String> {
+    let mut orig = text.trim();
+    let mut l = orig.to_lowercase();
+    // "hey nuvra, open firefox": a wake phrase makes the rest a request
+    let mut addressed = false;
+    for w in ["hey nuvra", "ok nuvra", "okay nuvra", "nuvra"] {
+        if l.starts_with(w) && orig.is_char_boundary(w.len()) {
+            orig = orig[w.len()..].trim_start_matches([',', ' ']);
+            l = orig.to_lowercase();
+            addressed = true;
+            break;
+        }
+    }
+    let l = l;
+    let orig = orig.to_string();
+    let words: Vec<&str> = l.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    if pending && yes_no(&l).is_some() {
+        return Some(l);
+    }
+    if ["stop", "stop it", "cancel", "never mind", "nevermind", "abort", "quit it", "stop stop"].contains(&l.as_str()) {
+        return Some(l);
+    }
+    if words.len() < 2 || words.iter().all(|w| FILLER.contains(w)) {
+        return None;
+    }
+    if conf < 0.55 || (words.len() <= 3 && conf < 0.7) {
+        return None;
+    }
+    if addressed {
+        return Some(orig);
+    }
+    let verb = words.iter().take(5).any(|w| VERBS.contains(w));
+    let ask = words.first().map(|w| ASKS.contains(w)).unwrap_or(false) && words.len() >= 3;
+    if busy {
+        const LEAD: [&str; 10] = ["no", "wait", "actually", "instead", "use", "try", "also", "then", "not", "make"];
+        if words.first().map(|w| LEAD.contains(w)).unwrap_or(false) || verb {
+            return Some(orig);
+        }
+        return None;
+    }
+    if verb || ask {
+        return Some(orig);
+    }
+    None
+}
+
+/// Is this a correction to the running task rather than a new task?
+fn is_steering(l: &str) -> bool {
+    const LEAD: [&str; 16] = ["no ", "no,", "not ", "wait", "actually", "instead", "but ", "use ", "make it", "the other", "try ", "go back", "also ", "and ", "with ", "then "];
+    let words = l.split_whitespace().count();
+    LEAD.iter().any(|p| l.starts_with(p)) || words <= 3
+}
+
+fn yes_no(l: &str) -> Option<bool> {
+    let l = l.trim();
+    const YES: [&str; 14] = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "go ahead", "do it", "allow", "confirm", "yes please", "go", "send it"];
+    const NO: [&str; 10] = ["no", "nope", "don't", "do not", "skip", "cancel", "no thanks", "not now", "deny", "nah"];
+    if YES.contains(&l) || l.starts_with("yes ") {
+        return Some(true);
+    }
+    if NO.contains(&l) || l.starts_with("no ") {
+        return Some(false);
+    }
+    None
+}
+
+/// Is `heard` most likely our own speech picked up by the mic?
+fn echo(heard: &str, spoken: &str) -> bool {
+    let sp: std::collections::HashSet<String> = spoken.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
+    let words: Vec<String> = heard.to_lowercase().split_whitespace().map(String::from).collect();
+    if words.is_empty() || sp.is_empty() {
+        return false;
+    }
+    let hit = words.iter().filter(|w| sp.contains(w.trim_matches(|c: char| !c.is_alphanumeric()))).count();
+    // short phrases must match completely ("close firefox" after "Opening Firefox" is a real request);
+    // longer ones when most of the words, or a long run of them, came from what Nuvra said
+    if words.len() <= 2 {
+        return hit == words.len();
+    }
+    hit as f32 / words.len() as f32 >= 0.6 || (words.len() >= 6 && hit >= 4)
+}
+
+pub static LAST_FOREIGN: Mutex<Option<crate::wm::Win>> = Mutex::new(None);
+
+fn start_watchers(sh: Arc<Shared>, ctx: egui::Context, bg: Sender<Bg>) {
+    // global hotkey events
+    {
+        let ctx = ctx.clone();
+        let bg = bg.clone();
+        std::thread::spawn(move || {
+            let rx = global_hotkey::GlobalHotKeyEvent::receiver();
+            while let Ok(e) = rx.recv() {
+                if e.state == global_hotkey::HotKeyState::Pressed {
+                    let _ = bg.send(Bg::Hotkey);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+    // remember the last window that wasn't ours
+    std::thread::spawn(|| loop {
+        if let Some(w) = crate::wm::active() {
+            if w.pid != crate::wm::own_pid() {
+                *LAST_FOREIGN.lock().unwrap() = Some(w);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    });
+    // Esc twice = stop; real user input while working = pause
+    {
+        let sh = sh.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut last_esc = 0u64;
+            let mut last_pos: Option<(f64, f64)> = None;
+            let r = rdev::listen(move |ev| {
+                let now = crate::input::now_ms();
+                let injected = now.saturating_sub(crate::input::LAST_INJECT_MS.load(Ordering::Relaxed)) < 150;
+                let ours = PANEL_FOCUSED.load(Ordering::Relaxed) || PANEL_HOVERED.load(Ordering::Relaxed);
+                let mut user = false;
+                match ev.event_type {
+                    rdev::EventType::KeyPress(rdev::Key::Escape) if !injected => {
+                        if now - last_esc < 1000 {
+                            sh.stop.store(true, Ordering::SeqCst);
+                            *sh.ok_answer.lock().unwrap() = Some(false);
+                            ctx.request_repaint();
+                            last_esc = 0;
+                        } else {
+                            last_esc = now;
+                        }
+                        user = true;
+                    }
+                    rdev::EventType::KeyPress(_) | rdev::EventType::ButtonPress(_) | rdev::EventType::Wheel { .. } => user = !injected,
+                    rdev::EventType::MouseMove { x, y } => {
+                        if let Some((px, py)) = last_pos {
+                            if !injected && ((x - px).abs() + (y - py).abs()) > 12.0 {
+                                user = true;
+                            }
+                        }
+                        last_pos = Some((x, y));
+                    }
+                    _ => {}
+                }
+                if user && !ours && sh.busy.load(Ordering::Relaxed) && sh.pending_ok.lock().unwrap().is_none() {
+                    sh.last_user_input_ms.store(now, Ordering::Relaxed);
+                    sh.paused.store(true, Ordering::Relaxed);
+                }
+            });
+            if let Err(e) = r {
+                crate::log::warn(&format!("keyboard/mouse watcher unavailable ({e:?}); use the Stop button"));
+            }
+        });
+    }
+}
+
+/// Colours for one theme. Themes change colours only, never the layout.
+pub struct Pal {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub dark: bool,
+    pub text: Color32,
+    pub muted: Color32,
+    pub border: Color32,
+    pub surface: Color32,
+    pub surface2: Color32,
+    pub field: Color32,
+    pub accent: Color32,
+    pub teal: Color32,
+    /// glass fill (with a compositor) and the solid fill without one
+    pub fill: Color32,
+    pub solid: Color32,
+    /// the frosted tint toward the bottom of a shape
+    pub tint_bot: Color32,
+    pub rim: Color32,
+    pub rim_w: f32,
+    pub rim_in: Color32,
+    pub shadow: Color32,
+    pub cloud_top: Color32,
+    pub cloud_bot: Color32,
+    /// base colour for faint fills (chips, the Voice/Type track)
+    pub wash: Color32,
+}
+
+const fn c(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+pub static PALS: [Pal; 4] = [
+    Pal {
+        name: "cloud",
+        label: "Cloud (white)",
+        dark: false,
+        text: c(26, 31, 44),
+        muted: c(104, 113, 132),
+        border: c(214, 221, 234),
+        surface: c(255, 255, 255),
+        surface2: c(233, 238, 247),
+        field: c(237, 241, 248),
+        accent: c(59, 110, 246),
+        teal: c(38, 186, 204),
+        fill: Color32::from_rgba_premultiplied(247, 248, 250, 244),
+        solid: c(250, 252, 255),
+        tint_bot: Color32::from_rgba_premultiplied(160, 165, 176, 70),
+        rim: Color32::from_rgba_premultiplied(176, 185, 202, 220),
+        rim_w: 1.0,
+        rim_in: Color32::from_rgba_premultiplied(210, 210, 210, 210),
+        shadow: Color32::from_rgba_premultiplied(7, 10, 18, 42),
+        cloud_top: c(214, 226, 255),
+        cloud_bot: c(110, 150, 248),
+        wash: c(60, 80, 130),
+    },
+    Pal {
+        name: "midnight",
+        label: "Midnight glass",
+        dark: true,
+        text: c(236, 240, 248),
+        muted: c(150, 160, 182),
+        border: c(62, 70, 92),
+        surface: c(34, 39, 54),
+        surface2: c(46, 53, 72),
+        field: c(26, 30, 42),
+        accent: c(96, 162, 255),
+        teal: c(70, 215, 225),
+        fill: Color32::from_rgba_premultiplied(18, 21, 30, 228),
+        solid: c(22, 26, 36),
+        tint_bot: Color32::from_rgba_premultiplied(10, 13, 22, 40),
+        rim: Color32::from_rgba_premultiplied(34, 34, 34, 34),
+        rim_w: 1.0,
+        rim_in: Color32::from_rgba_premultiplied(9, 9, 9, 9),
+        shadow: Color32::from_rgba_premultiplied(0, 0, 0, 95),
+        cloud_top: c(214, 226, 255),
+        cloud_bot: c(110, 150, 248),
+        wash: c(255, 255, 255),
+    },
+    Pal {
+        name: "pastel",
+        label: "Pastel",
+        dark: false,
+        text: c(46, 36, 62),
+        muted: c(122, 108, 140),
+        border: c(228, 214, 236),
+        surface: c(255, 251, 253),
+        surface2: c(244, 234, 246),
+        field: c(246, 238, 248),
+        accent: c(150, 96, 226),
+        teal: c(236, 128, 168),
+        fill: Color32::from_rgba_premultiplied(240, 232, 235, 240),
+        solid: c(255, 247, 250),
+        tint_bot: Color32::from_rgba_premultiplied(208, 196, 220, 88),
+        rim: Color32::from_rgba_premultiplied(209, 191, 213, 230),
+        rim_w: 1.0,
+        rim_in: Color32::from_rgba_premultiplied(200, 200, 200, 200),
+        shadow: Color32::from_rgba_premultiplied(19, 11, 22, 40),
+        cloud_top: c(255, 228, 242),
+        cloud_bot: c(184, 156, 250),
+        wash: c(130, 90, 170),
+    },
+    Pal {
+        name: "contrast",
+        label: "High contrast",
+        dark: false,
+        text: c(0, 0, 0),
+        muted: c(48, 48, 58),
+        border: c(0, 0, 0),
+        surface: c(255, 255, 255),
+        surface2: c(232, 232, 238),
+        field: c(255, 255, 255),
+        accent: c(0, 72, 200),
+        teal: c(0, 118, 140),
+        fill: c(255, 255, 255),
+        solid: c(255, 255, 255),
+        tint_bot: Color32::TRANSPARENT,
+        rim: c(0, 0, 0),
+        rim_w: 2.0,
+        rim_in: Color32::TRANSPARENT,
+        shadow: Color32::from_rgba_premultiplied(0, 0, 0, 60),
+        cloud_top: c(150, 190, 255),
+        cloud_bot: c(20, 80, 210),
+        wash: c(0, 0, 0),
+    },
+];
+
+pub static THEME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn pal() -> &'static Pal {
+    &PALS[THEME.load(Ordering::Relaxed).min(PALS.len() - 1)]
+}
+
+/// Pick the theme by its name (unknown names fall back to the white one).
+pub fn set_theme(name: &str) {
+    let i = PALS.iter().position(|p| p.name == name).unwrap_or(0);
+    THEME.store(i, Ordering::Relaxed);
+}
+
+impl Pal {
+    /// A faint fill of the theme's wash colour.
+    fn tint(&self, a: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(self.wash.r(), self.wash.g(), self.wash.b(), if self.name == "contrast" { a.saturating_mul(2) } else { a })
+    }
+}
+
+const RED: Color32 = Color32::from_rgb(222, 72, 72);
+const WARN: Color32 = Color32::from_rgb(214, 140, 30);
+const GREEN: Color32 = Color32::from_rgb(34, 170, 110);
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+fn style(ctx: &egui::Context) {
+    use egui::{FontFamily, FontId, TextStyle};
+    let mut v = if pal().dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.panel_fill = Color32::TRANSPARENT;
+    v.window_fill = pal().surface;
+    v.extreme_bg_color = pal().field;
+    v.faint_bg_color = pal().surface2;
+    v.override_text_color = Some(pal().text);
+    v.hyperlink_color = pal().accent;
+    v.selection.bg_fill = pal().accent.gamma_multiply(0.35);
+    v.selection.stroke = egui::Stroke::new(1.0, pal().accent);
+    v.window_corner_radius = 14.into();
+    v.menu_corner_radius = 10.into();
+    v.window_stroke = egui::Stroke::new(1.0, pal().border);
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(30) };
+    let r: egui::CornerRadius = 9.into();
+    v.widgets.noninteractive.bg_fill = pal().surface;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, pal().border);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, pal().text);
+    v.widgets.noninteractive.corner_radius = r;
+    v.widgets.inactive.bg_fill = pal().surface2;
+    v.widgets.inactive.weak_bg_fill = pal().surface2;
+    v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, pal().text);
+    v.widgets.inactive.corner_radius = r;
+    v.widgets.hovered.bg_fill = lerp_c(pal().surface2, pal().accent, 0.12);
+    v.widgets.hovered.weak_bg_fill = lerp_c(pal().surface2, pal().accent, 0.12);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal().accent.gamma_multiply(0.5));
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, pal().text);
+    v.widgets.hovered.corner_radius = r;
+    v.widgets.active.bg_fill = pal().accent;
+    v.widgets.active.weak_bg_fill = pal().accent;
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, pal().text);
+    v.widgets.active.corner_radius = r;
+    v.widgets.open.corner_radius = r;
+    v.widgets.open.weak_bg_fill = pal().surface2;
+    // strong text would otherwise take the pressed-button white and vanish
+    v.override_text_color = None;
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, pal().text);
+    ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        s.text_styles = [
+            (TextStyle::Heading, FontId::new(16.5, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Small, FontId::new(12.0, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+        ]
+        .into();
+        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 30.0;
+        s.spacing.window_margin = egui::Margin::same(14);
+        s.spacing.combo_width = 200.0;
+    });
+}
+
+/// A titled card used in settings.
+fn card(ui: &mut egui::Ui, title: &str, hint: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(pal().surface.gamma_multiply(if pal().dark { 0.9 } else { 0.85 })).stroke(egui::Stroke::new(1.0, pal().border)).corner_radius(12.0).inner_margin(14.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title.to_uppercase()).size(11.5).strong().color(pal().muted));
+        if !hint.is_empty() {
+            ui.label(RichText::new(hint).color(pal().muted).small());
+        }
+        ui.add_space(4.0);
+        add(ui);
+    });
+    ui.add_space(10.0);
+}
+
+impl eframe::App for NuvraApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.pump();
+        PANEL_FOCUSED.store(ctx.input(|i| i.focused), Ordering::Relaxed);
+        PANEL_HOVERED.store(ctx.input(|i| i.pointer.has_pointer()), Ordering::Relaxed);
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::V)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        // mic level history for the voice bars
+        let lv = if self.mic_on { self.listener.as_ref().map(|l| l.level.load(Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0) } else { 0.0 };
+        self.levels.push_back(lv);
+        while self.levels.len() > 40 {
+            self.levels.pop_front();
+        }
+        let form = self.form();
+        let card = if matches!(form, Form::Hud | Form::Input | Form::Details) { self.card() } else { None };
+        let card_h = card.as_ref().map(|c| c.height()).unwrap_or(0.0);
+        // targets: the cloud's opacity, the main shape (size and how far down), the card and the step list
+        let (cloud_t, main_t, main_y_t) = match form {
+            Form::Cloud => (1.0, egui::vec2(CLOUD.x * 0.6, 0.0), CLOUD.y),
+            Form::Chip => (1.0, egui::vec2(self.chip_width(&ctx), CHIP_H), CLOUD.y + 2.0),
+            Form::Hud | Form::Input | Form::Details => (0.0, HUD, 0.0),
+            Form::Settings => (0.0, SETTINGS, 0.0),
+        };
+        let panel_t = if form == Form::Details { PANEL_H } else { 0.0 };
+        let glass = GLASS.load(Ordering::Relaxed);
+        let anim = |id: &str, v: f32, t: f32| if glass { ctx.animate_value_with_time(egui::Id::new(id), v, t) } else { v };
+        let acl = anim("a-cloud", cloud_t, 0.16);
+        let aw = anim("a-w", main_t.x, 0.22);
+        let ah = anim("a-h", main_t.y, 0.22);
+        let ay = anim("a-y", main_y_t, 0.22);
+        let ac = anim("a-card", if card.is_some() { 1.0 } else { 0.0 }, 0.2);
+        let ach = anim("a-card-h", if card_h > 0.0 { card_h } else { self.last_card_h }, 0.2);
+        if card_h > 0.0 {
+            self.last_card_h = card_h;
+        }
+        let ap = anim("a-panel", panel_t, 0.22);
+        let size_of = |cl: f32, w: f32, h: f32, y: f32, c: f32, chh: f32, pn: f32| {
+            let mut sw = w.max(if cl > 0.01 { CLOUD.x } else { 0.0 });
+            let mut shh = if cl > 0.01 { CLOUD.y } else { 0.0 };
+            shh = shh.max(y + h);
+            let mut below = y + h;
+            if c > 0.01 {
+                below += GAP + chh * c;
+                sw = sw.max(HUD.x);
+            }
+            if pn > 0.5 {
+                below += GAP + pn;
+                sw = sw.max(HUD.x);
+            }
+            egui::vec2(sw.max(CLOUD.x), shh.max(below).max(CLOUD.y * 0.5))
+        };
+        let menu_open = self.menu_seen + 3 >= ctx.cumulative_pass_nr() && self.menu_seen > 0;
+        let target = size_of(cloud_t, main_t.x, main_t.y, main_y_t, if card.is_some() { 1.0 } else { 0.0 }, card_h, panel_t);
+        let target = if menu_open { target.max(egui::vec2(260.0, CLOUD.y + 200.0)) } else { target };
+        let now = size_of(acl, aw, ah, ay, ac, ach, ap);
+        // the window grows at once and shrinks only after the shape has
+        let want = egui::vec2(
+            if now.x > target.x + 0.5 { self.applied.x.max(now.x) } else { target.x },
+            if now.y > target.y + 0.5 { self.applied.y.max(now.y) } else { target.y },
+        );
+        self.fit_window(&ctx, want);
+        let settled = (aw - main_t.x).abs() < 1.0 && (ah - main_t.y).abs() < 1.0 && (ay - main_y_t).abs() < 1.0 && (ap - panel_t).abs() < 1.0 && (ac - if card.is_some() { 1.0 } else { 0.0 }).abs() < 0.03;
+        let m = margin();
+        let t = ctx.input(|i| i.time) as f32;
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(m as i8))).show(ui, |ui| {
+            let area = ui.max_rect();
+            let cx = area.center().x;
+            let top = area.top();
+            let p = ui.painter().clone();
+            // ---- the cloud
+            if acl > 0.01 {
+                let cc = egui::pos2(cx, top + CLOUD.y / 2.0);
+                paint_cloud(&p, cc, 1.12, acl, t, lv, self.mic_on, self.tts.speaking.load(Ordering::Relaxed), !self.mic_on && self.mic_error.is_some() && !self.dl_running);
+                if settled && matches!(form, Form::Cloud | Form::Chip) {
+                    let resp = ui.interact(egui::Rect::from_center_size(cc, CLOUD), egui::Id::new("cloud"), egui::Sense::click_and_drag());
+                    if resp.drag_started() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if resp.clicked() {
+                        self.open_input();
+                    }
+                    let tip = if self.mic_on { "Listening. Click to type, right-click for more" } else { "Click to ask Nuvra something, right-click for more" };
+                    resp.on_hover_text(tip).context_menu(|ui| {
+                        self.menu_seen = ui.ctx().cumulative_pass_nr();
+                        ui.set_min_width(190.0);
+                        if ui.button("Show the steps").clicked() {
+                            self.view = View::Chat;
+                            ui.close();
+                        }
+                        if ui.button(if self.mic_on { "Mute the microphone" } else { "Turn the microphone on" }).clicked() {
+                            self.orb_clicked();
+                            ui.close();
+                        }
+                        if ui.button("Settings").clicked() {
+                            self.view = View::Settings;
+                            ui.close();
+                        }
+                        if ui.button("Quit Nuvra").clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                }
+            }
+            // ---- the main shape
+            let body = egui::Rect::from_min_size(egui::pos2(cx - aw / 2.0, top + ay), egui::vec2(aw, ah));
+            if ah > 1.0 {
+                let radius = if ah <= HUD.y + 1.0 { (ah / 2.0).min(if form == Form::Chip { ah / 2.0 } else { 24.0 }) } else { 22.0 };
+                paint_body(&p, body, radius);
+            }
+            // ---- the card under the task bar
+            let card_r = egui::Rect::from_min_size(egui::pos2(cx - HUD.x / 2.0, top + HUD.y + GAP), egui::vec2(HUD.x, ach * ac));
+            if ac > 0.02 && ach > 1.0 {
+                let edge = if matches!(card, Some(Card::Approve(_)) | Some(Card::Waiting(_))) || ac < 1.0 { Some(WARN) } else { None };
+                paint_glass(&p, card_r, 20.0_f32.min(card_r.height() / 2.0), edge);
+            }
+            // ---- the step list
+            let panel_top = top + HUD.y + GAP + if card.is_some() { card_h + GAP } else { 0.0 };
+            let panel_r = egui::Rect::from_min_size(egui::pos2(cx - HUD.x / 2.0, panel_top), egui::vec2(HUD.x, ap));
+            if ap > 1.0 {
+                paint_body(&p, panel_r, 20.0_f32.min(ap / 2.0));
+            }
+            if !settled {
+                ui.ctx().request_repaint();
+                return;
+            }
+            match form {
+                Form::Cloud => {}
+                Form::Chip => self.chip_row(ui, body),
+                Form::Hud | Form::Input | Form::Details => {
+                    self.hud_row(ui, body, form);
+                    if let Some(c) = &card {
+                        self.card_ui(ui, card_r, c);
+                    }
+                    if form == Form::Details {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(panel_r).layout(egui::Layout::top_down(egui::Align::Min)), |ui| self.chat_view(ui));
+                    }
+                }
+                Form::Settings => {
+                    let head = egui::Rect::from_min_size(body.min, egui::vec2(body.width(), 70.0));
+                    self.settings_header(ui, head);
+                    let rest = egui::Rect::from_min_max(egui::pos2(body.left(), head.bottom()), body.max);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rest).layout(egui::Layout::top_down(egui::Align::Min)), |ui| self.settings_view(ui));
+                }
+            }
+        });
+        // keep the timers that shrink it back running
+        if form == Form::Chip {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        if self.sh.busy.load(Ordering::SeqCst) || self.mic_on || self.dl_running || self.tts.speaking.load(Ordering::Relaxed) || form == Form::Cloud {
+            ctx.request_repaint_after(Duration::from_millis(if form == Form::Cloud && !self.mic_on { 120 } else { 50 }));
+        }
+    }
+
+    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
+        if GLASS.load(Ordering::Relaxed) {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            let c = pal().solid;
+            [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+        }
+    }
+}
+
+
+/// Read text from the system clipboard (falls back to the X11/Wayland primary selection).
+pub fn clipboard_text() -> Option<String> {
+    let mut cb = arboard::Clipboard::new().ok()?;
+    if let Ok(t) = cb.get_text() {
+        if !t.trim().is_empty() {
+            return Some(t);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use arboard::{GetExtLinux, LinuxClipboardKind};
+        if let Ok(t) = cb.get().clipboard(LinuxClipboardKind::Primary).text() {
+            if !t.trim().is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+/// Right-click menu with Paste for any text field.
+fn paste_menu(r: &egui::Response, s: &mut String) {
+    r.context_menu(|ui| {
+        if ui.button("Paste").clicked() {
+            if let Some(t) = clipboard_text() {
+                s.push_str(t.trim_end_matches(['\n', '\r']));
+            }
+            ui.close();
+        }
+        if ui.button("Clear").clicked() {
+            s.clear();
+            ui.close();
+        }
+    });
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+    #[test]
+    fn drops_junk_and_echo() {
+        for j in ["them", "but", "nope", "lisa", "parameter", "watching", "hello", "uh huh", "the us ml cause the xml invoke name eagles phil", "you're an asshole he says hello so i have nothing specific to do yet"] {
+            assert!(heard(j, 0.9, false, false).is_none(), "{j}");
+        }
+        assert!(heard("open firefox", 0.95, false, false).is_some());
+        assert!(heard("can you check my email", 0.9, false, false).is_some());
+        assert!(heard("hey nuvra play some music", 0.9, false, false).is_some());
+        assert!(heard("open firefox", 0.4, false, false).is_none());
+        assert!(heard("yes", 0.8, true, true).is_some());
+        assert!(heard("stop", 0.8, false, true).is_some());
+        assert!(heard("but", 0.9, false, true).is_none());
+        assert!(heard("trying to dismiss the lock screen prompt", 0.9, false, true).is_none());
+        // Nuvra's own sentence coming back through the mic
+        assert!(echo("your task just says hello what would you like me to know", "Hi! Your task just says \"hello\" — what would you like me to do?"));
+        assert!(echo("the screen is still the lock screen asking for nine always password and i can't type or bypass password", "The screen is still the lock screen asking for Niloy's password, and I can't type or bypass passwords."));
+        assert!(!echo("open firefox", "Opening Files"));
+        assert!(!echo("close firefox", "Opening Firefox"));
+        assert!(echo("typing hello niloy", "Typing \"hello Niloy\""));
+    }
+}
