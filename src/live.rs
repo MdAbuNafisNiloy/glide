@@ -369,6 +369,8 @@ fn run_live_loop(
     let mut resumption_handle: Option<String> = None;
     let mut seen_call_ids: HashSet<String> = HashSet::new();
     let mut backoff_ms = 800u64;
+    // give up after a few failed connects so the app can fall back to the local mic
+    let mut connect_fails = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
         let Some(api_key) = pick_api_key(&s) else {
@@ -385,11 +387,18 @@ fn run_live_loop(
 
         let url = ws_url(&api_key);
         let (mut ws, _) = match tungstenite::connect(url.as_str()) {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                connect_fails = 0;
+                pair
+            }
             Err(e) => {
                 let msg = format!("Live connect failed: {e}");
                 crate::log::warn(&msg);
                 emit(LiveEv::Error(msg));
+                connect_fails += 1;
+                if connect_fails >= 3 {
+                    break;
+                }
                 // Wait with backoff before retrying
                 let t0 = Instant::now();
                 while t0.elapsed() < Duration::from_millis(backoff_ms) && !stop.load(Ordering::Relaxed) {

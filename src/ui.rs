@@ -632,7 +632,7 @@ pub struct GlideApp {
 
 fn notify_of(ctx: &egui::Context) -> agent::Notify {
     let c = ctx.clone();
-    Arc::new(move || c.request_repaint())
+    Arc::new(move || c.request_repaint_after(std::time::Duration::from_millis(25)))
 }
 
 impl GlideApp {
@@ -765,10 +765,22 @@ impl GlideApp {
         app.register_hotkey();
         start_watchers(sh, cc.egui_ctx.clone(), bg_tx);
         crate::proactive::start(pro_tx, notify_of(&cc.egui_ctx));
-        if (app.s.voice_enabled && stt::ready_for(&app.s).is_ok()) || std::env::var_os("GLIDE_TEST_HEAR").is_some() {
+        let test_mic = std::env::var_os("GLIDE_TEST_HEAR").is_some();
+        if app.s.voice_enabled && app.s.live_enabled && !test_mic {
+            // Gemini Live by default; set_live falls back to the local mic if it can't start
+            app.set_live(true);
+        } else if (app.s.voice_enabled && stt::ready_for(&app.s).is_ok()) || test_mic {
             app.set_mic(true);
         }
         app
+    }
+
+    /// Live couldn't start or dropped: go back to the local recognizer so Glide never goes deaf.
+    fn live_fallback(&mut self) {
+        if self.s.voice_enabled && !self.mic_on && stt::ready_for(&self.s).is_ok() {
+            crate::log::info("live unavailable: listening with the local recognizer");
+            self.set_mic(true);
+        }
     }
 
     fn register_hotkey(&mut self) {
@@ -1069,10 +1081,14 @@ impl GlideApp {
                 }
                 Err(e) => {
                     let msg = e.to_string();
+                    crate::log::warn(&format!("live start failed: {}", crate::keys::redact(&msg)));
                     self.notice = Some((msg.clone(), Instant::now()));
-                    let mut rep = self.sh.reply.lock().unwrap();
-                    rep.title = "Gemini Live".into();
-                    rep.set_text(msg);
+                    {
+                        let mut rep = self.sh.reply.lock().unwrap();
+                        rep.title = "Gemini Live".into();
+                        rep.set_text(msg);
+                    }
+                    self.live_fallback();
                 }
             }
         } else {
@@ -1335,6 +1351,7 @@ impl GlideApp {
             match lev {
                 crate::live::LiveEv::Connecting => self.live_status = "Live · Connecting…".into(),
                 crate::live::LiveEv::Connected { resumed } => {
+                    crate::log::info(&format!("live connected ({}, resumed {resumed})", self.s.live_model));
                     self.live_status = "Live".into();
                     earcon::play(Earcon::Wake, self.s.earcons);
                     self.notice = Some((
@@ -1373,15 +1390,18 @@ impl GlideApp {
                     self.live_status = format!("Live · {name}");
                 }
                 crate::live::LiveEv::Error(e) => {
+                    crate::log::warn(&format!("live: {}", crate::keys::redact(&e)));
                     self.notice = Some((crate::plan::clip(&e, 70), Instant::now()));
                     let mut rep = self.sh.reply.lock().unwrap();
                     rep.title = "Gemini Live".into();
                     rep.set_text(e);
                 }
                 crate::live::LiveEv::Disconnected => {
+                    crate::log::info("live disconnected");
                     self.live = None;
                     self.live_status.clear();
                     self.live_reply_open = false;
+                    self.live_fallback();
                 }
             }
         }
@@ -1730,7 +1750,9 @@ impl GlideApp {
         if resp.on_hover_text("Stop (Esc twice)").clicked() {
             self.stop();
         }
-        ui.ctx().request_repaint();
+        // the spinner needs ~30 fps, not every frame the GPU can make: an
+        // always-on-top see-through window redrawn flat out stalls the desktop
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 
     /// Click the resting island to ask, drag to move, right-click for more.
@@ -4019,7 +4041,7 @@ impl eframe::App for GlideApp {
             // Only pause painting content during large panel transitions (Settings/Details/Input);
             // NEVER blank out the live working/listening island!
             if !settled {
-                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
                 if matches!(form, Form::Settings | Form::Details | Form::Input) {
                     return;
                 }
@@ -4069,7 +4091,8 @@ impl eframe::App for GlideApp {
             ctx.request_repaint_after(Duration::from_millis(if self.mic_on { 40 } else { 120 }));
         }
         if self.sh.busy.load(Ordering::SeqCst) || self.mic_on || self.live.is_some() || self.dl_running || self.tts.speaking.load(Ordering::Relaxed) || form == Form::Cloud {
-            ctx.request_repaint_after(Duration::from_millis(if form == Form::Cloud && !self.mic_on && self.live.is_none() { 120 } else { 50 }));
+            let busy = self.sh.busy.load(Ordering::Relaxed);
+            ctx.request_repaint_after(Duration::from_millis(if busy { 40 } else if form == Form::Cloud && !self.mic_on && self.live.is_none() { 150 } else { 80 }));
         }
     }
 

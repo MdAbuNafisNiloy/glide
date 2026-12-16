@@ -142,6 +142,11 @@ impl Input {
         Ok(())
     }
 
+    /// Let go of the left button (end of every task, whatever happened).
+    pub fn release_left(&mut self) {
+        let _ = self.e.button(Button::Left, Direction::Release);
+    }
+
     fn stroke_moves(&mut self, x0: i32, y0: i32, rest: &[(i32, i32)], step_px: f64, step_ms: u64) -> Result<()> {
         let mut cur = (x0, y0);
         for &(tx, ty) in rest {

@@ -383,7 +383,7 @@ impl Default for Settings {
             proactive_enabled: true,
             proactive_clipboard: true,
             two_stage_safety: true,
-            live_enabled: false,
+            live_enabled: true,
             live_provider: "gemini".into(),
             live_model: "gemini-4-live".into(),
             live_voice: "Puck".into(),
@@ -403,7 +403,7 @@ impl Default for Settings {
 pub const DEFAULT_VOICE_STYLE: &str = "A calm, quick, confident AI assistant with a dry wit. Crisp diction, brisk pace, warm but never chatty.";
 
 /// Bumped when a release changes defaults that existing settings files should pick up.
-pub const SETTINGS_VERSION: u32 = 7;
+pub const SETTINGS_VERSION: u32 = 8;
 
 pub fn config_dir() -> PathBuf {
     if let Ok(p) = std::env::var("GLIDE_HOME") {
@@ -530,6 +530,11 @@ impl Settings {
             // Glide 0.7.2: silent by default. It listens, shows text and acts;
             // talking closes the mic and slows everything down.
             s.speak_replies = false;
+        }
+        if s.settings_version < 8 {
+            // Glide 0.7.3: Gemini Live is the default voice path (falls back to
+            // the local recognizer when it can't connect)
+            s.live_enabled = true;
         }
         if s.settings_version < SETTINGS_VERSION {
             // Glide 0.7.1: switch to Fastest (300+ cpm) by default.

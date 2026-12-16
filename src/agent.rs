@@ -317,7 +317,16 @@ pub fn spawn(s: Settings, sh: Arc<Shared>, tx: Sender<Ev>, notify: Notify, goal:
         let result = match Input::new(speed) {
             Ok(input) => {
                 let mut cx = Ctx { s, sh: sh.clone(), tx: tx.clone(), notify: notify.clone(), input, last_said: Default::default(), web_win: None };
-                run(&mut cx, &goal)
+                crate::log::info(&format!("start: {goal}"));
+                // a panic must end the task, not leave Glide "working" forever
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut cx, &goal))).unwrap_or_else(|p| {
+                    let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+                    crate::log::error(&format!("task panicked: {why}"));
+                    Err(anyhow!("Something broke inside Glide, so I stopped."))
+                });
+                // never leave a mouse button held down after a task
+                cx.input.release_left();
+                r
             }
             Err(e) => Err(e),
         };
@@ -332,6 +341,7 @@ pub fn spawn(s: Settings, sh: Arc<Shared>, tx: Sender<Ev>, notify: Notify, goal:
             Ok(msg) => {
                 let m = if msg == IGNORED { msg.clone() } else { plan::clean_text(&msg) };
                 let m = if m.is_empty() { "Done".to_string() } else { m };
+                crate::log::info(&format!("end: {}", plan::clip(&m, 120)));
                 if m != IGNORED && m != "Stopped" {
                     earcon::play(Earcon::Done, earcons);
                 }
@@ -1065,10 +1075,23 @@ fn img_of(cx: &Ctx, o: &Obs, max_w: u32) -> Option<ImageData> {
 }
 
 fn to_screen(o: &Obs, x: f64, y: f64) -> (i32, i32) {
-    if let Some((ox, oy, cs)) = o.crop {
-        return (ox as i32 + (x / cs).round() as i32, oy as i32 + (y / cs).round() as i32);
+    let (px, py) = if let Some((ox, oy, cs)) = o.crop {
+        (ox as i32 + (x / cs).round() as i32, oy as i32 + (y / cs).round() as i32)
+    } else {
+        ((x / o.scale).round() as i32, (y / o.scale).round() as i32)
+    };
+    // a point the model made up off the edge must never send the mouse off screen
+    let (sw, sh) = if o.screen.0 > 0 { o.screen } else { screen::screen_size() };
+    (px.clamp(0, sw as i32 - 1), py.clamp(0, sh as i32 - 1))
+}
+
+/// Keep drawing inside the app being drawn in: a stroke that leaves the
+/// window drags across other apps, the panel or the desktop.
+fn inside_window(o: &Obs, p: (i32, i32)) -> (i32, i32) {
+    match o.win.as_ref().map(|w| w.rect) {
+        Some((x, y, w, h)) if w > 40 && h > 40 => (p.0.clamp(x + 4, x + w - 5), p.1.clamp(y + 4, y + h - 5)),
+        _ => p,
     }
-    ((x / o.scale).round() as i32, (y / o.scale).round() as i32)
 }
 
 enum Stream {
@@ -1146,7 +1169,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
                 Some(None) if !force_image => {
                     img_note = "(The screen has not changed since the last screenshot you saw.)\n".into();
                 }
-                Some(Some(((rx, ry, rw, rh), frac))) if cx.s.diff_crop && !force_image && frac < 0.35 && probe.elems.is_empty() => {
+                Some(Some(((rx, ry, rw, rh), frac))) if cx.s.diff_crop && !force_image && !visual_app && frac < 0.35 && probe.elems.is_empty() => {
                     // Small changed region (e.g. popup/menu) -> send a padded diff-crop (saves 60-80% vision tokens)
                     if let Some(f) = &probe.frame {
                         let px = rx.saturating_sub(48);
@@ -1372,6 +1395,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
             return Ok(q.clone());
         }
         if let Some(why) = broke {
+            crate::log::info(&format!("  replan: {}", plan::clip(&why, 160)));
             if let Some(msg) = why.strip_prefix("STOP:") {
                 return Ok(msg.to_string());
             }
@@ -1828,6 +1852,7 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
         return Ok(Flow::Replan("The screen got locked; wait for the user.".into()));
     }
     let desc = a.describe();
+    crate::log::info(&format!("  step: {}", plan::clip(&desc, 140)));
     cx.emit(Ev::Step(plan::clip(&desc, 80)));
     let (_, _, settle) = cx.s.action_speed.timings();
     let prev_win = o.win.as_ref().map(|w| w.id);
@@ -1980,14 +2005,15 @@ fn exec(cx: &mut Ctx, a: &Action, o: &mut Obs, stale: &mut bool, typed_before: &
         }
         "drag" => {
             let (x, y) = point.ok_or_else(|| anyhow!("drag needs x,y"))?;
-            let (x2, y2) = to_screen(o, a.x2.unwrap_or(0.0), a.y2.unwrap_or(0.0));
+            let (x, y) = inside_window(o, (x, y));
+            let (x2, y2) = inside_window(o, to_screen(o, a.x2.unwrap_or(0.0), a.y2.unwrap_or(0.0)));
             cx.input.drag(x, y, x2, y2)?;
             *stale = true;
             a11y::invalidate();
         }
         "stroke" => {
             let raw = a.points.as_ref().ok_or_else(|| anyhow!("stroke needs points [[x,y],...]"))?;
-            let pts: Vec<(i32, i32)> = raw.iter().map(|p| to_screen(o, p[0], p[1])).collect();
+            let pts: Vec<(i32, i32)> = raw.iter().filter(|p| p.len() >= 2).map(|p| inside_window(o, to_screen(o, p[0], p[1]))).collect();
             if let Some(&(x0, y0)) = pts.first() {
                 set_cursor(cx, x0, y0);
             }
