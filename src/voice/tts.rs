@@ -514,7 +514,8 @@ impl Player {
         std::thread::spawn(move || {
             let err_flag = Arc::new(AtomicBool::new(false));
             match open_out(rate, q.clone(), chimes.clone(), a.clone(), speaking.clone(), err_flag.clone()) {
-                Ok(mut s) => {
+                Ok(stream) => {
+                    let mut s = Some(stream);
                     let _ = ok_tx.send(Ok(()));
                     loop {
                         match keep_rx.recv_timeout(std::time::Duration::from_millis(250)) {
@@ -522,10 +523,10 @@ impl Player {
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                 // Recover transparently if ALSA reported a stream error/underrun
                                 if err_flag.swap(false, Ordering::SeqCst) {
-                                    drop(s);
+                                    s.take();
                                     std::thread::sleep(std::time::Duration::from_millis(40));
                                     match open_out(rate, q.clone(), chimes.clone(), a.clone(), speaking.clone(), err_flag.clone()) {
-                                        Ok(ns) => s = ns,
+                                        Ok(ns) => s = Some(ns),
                                         Err(e) => {
                                             crate::log::warn(&format!("speaker reopen failed: {e}"));
                                             break;
@@ -566,7 +567,7 @@ fn open_out(
     let mut pos = 0f64;
     let mut cpos = 0f64;
     let mut idle = 0u32;
-    let next_from = |q: &mut VecDeque<i16>, p: &mut f64| -> Option<f32> {
+    let next_from = move |q: &mut VecDeque<i16>, p: &mut f64| -> Option<f32> {
         if q.len() < 2 {
             return None;
         }
