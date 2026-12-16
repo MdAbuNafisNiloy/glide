@@ -146,7 +146,7 @@ impl Card {
             Card::Approve(_) => REVIEW_H,
             Card::Waiting(_) => WAIT_H,
             Card::Reply(rep) => {
-                let chars_per_line = (560.0 / (rep.font_size * 0.54)).max(16.0);
+                let chars_per_line = (560.0_f32 / (rep.font_size * 0.54)).max(16.0);
                 let mut lines = 0.0f32;
                 for para in rep.text.split('\n') {
                     let len = para.chars().count().max(1) as f32;

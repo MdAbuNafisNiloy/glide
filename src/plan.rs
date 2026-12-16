@@ -724,7 +724,7 @@ mod tests {
         assert_eq!(p.actions[4].in_secs, Some(120));
         assert_eq!(p.actions[5].say.as_deref(), Some("Build finished"));
 
-        let t2 = r#"{"say":null,"plan":[{"do":"output","text":"Hello!","size":26,"color":"#22d3ee","bold":true,"pin":true},{"do":"stroke","points":[[10,20],[30,40],[50,20]]}],"done":true}"#;
+        let t2 = r##"{"say":null,"plan":[{"do":"output","text":"Hello!","size":26,"color":"#22d3ee","bold":true,"pin":true},{"do":"stroke","points":[[10,20],[30,40],[50,20]]}],"done":true}"##;
         let p2 = parse_plan(t2).unwrap();
         assert_eq!(p2.actions.len(), 2);
         assert_eq!(p2.actions[0].kind, "output");
