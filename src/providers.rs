@@ -184,12 +184,21 @@ fn data_url(img: &ImageData) -> String {
 }
 
 /// Per-provider adaptive reasoning level for OpenAI-compatible APIs:
-/// 0 = try "none" (fastest, zero thinking), 1 = try "low", 2 = omit reasoning_effort.
+/// 0 = try "none" (fastest, zero thinking), 1 = "minimal", 2 = "low", 3 = omit reasoning_effort.
 static REASONING_LEVEL: std::sync::Mutex<Option<std::collections::HashMap<String, u8>>> = std::sync::Mutex::new(None);
 /// Providers that rejected Gemini `thinkingConfig` this session.
 static NO_GEMINI_THINK: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 /// Providers that rejected `response_format: json_object` this session.
 static NO_JSON_MODE: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn effort_name(lv: u8) -> Option<&'static str> {
+    match lv {
+        0 => Some("none"),
+        1 => Some("minimal"),
+        2 => Some("low"),
+        _ => None,
+    }
+}
 
 fn reasoning_level(prov_id: &str) -> u8 {
     let g = REASONING_LEVEL.lock().unwrap();
@@ -227,28 +236,24 @@ pub fn chat(
     let want_json = json_mode && supports_json_mode(&prov.id) && !NO_JSON_MODE.lock().unwrap().contains(&prov.id);
     let mut res = match prov.wire {
         Wire::OpenAi => {
-            let mut lv = if s.fast_reasoning { reasoning_level(&prov.id) } else { 2 };
+            let mut lv = if s.fast_reasoning { reasoning_level(&prov.id) } else { 3 };
             let mut jmode = want_json;
             let mut tries = 0u8;
             let mut out = loop {
                 tries += 1;
-                let effort = match lv {
-                    0 => Some("none"),
-                    1 => Some("low"),
-                    _ => None,
-                };
+                let effort = effort_name(lv);
                 match openai_chat(&prov, &mref.model, msgs, max_tokens, jmode, stream, effort, cancel, on_delta) {
                     Ok(r) => break Ok(r),
-                    Err(e) if tries < 4 && (lv < 2 || jmode) && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
+                    Err(e) if tries < 5 && (lv < 3 || jmode) && { let m = e.to_string(); m.contains("HTTP 400") || m.contains("HTTP 422") } => {
                         let m = e.to_string().to_lowercase();
                         if jmode && (m.contains("response_format") || m.contains("json")) {
                             crate::log::info(&format!("{} doesn't take json_object; retrying without it", prov.name));
                             NO_JSON_MODE.lock().unwrap().insert(prov.id.clone());
                             jmode = false;
-                        } else if lv < 2 {
+                        } else if lv < 3 {
                             lv += 1;
                             set_reasoning_level(&prov.id, lv);
-                            crate::log::info(&format!("{} stepped reasoning_effort -> {}", prov.name, if lv == 1 { "low" } else { "omitted" }));
+                            crate::log::info(&format!("{} stepped reasoning_effort -> {}", prov.name, effort_name(lv).unwrap_or("omitted")));
                         } else if jmode {
                             NO_JSON_MODE.lock().unwrap().insert(prov.id.clone());
                             jmode = false;
@@ -264,11 +269,7 @@ pub fn chat(
             if out.text.trim().is_empty() && out.usage.output >= max_tokens.saturating_sub(24) as u64 && !cancel.load(Ordering::Relaxed) {
                 let bigger = (max_tokens * 2).clamp(2400, 4096);
                 crate::log::warn(&format!("{}:{} hit max_tokens={} with empty content; retrying with {}", prov.id, mref.model, max_tokens, bigger));
-                let effort = match reasoning_level(&prov.id) {
-                    0 => Some("none"),
-                    1 => Some("low"),
-                    _ => None,
-                };
+                let effort = effort_name(reasoning_level(&prov.id));
                 if let Ok(r2) = openai_chat(&prov, &mref.model, msgs, bigger, jmode, stream, effort, cancel, on_delta) {
                     out = r2;
                 }

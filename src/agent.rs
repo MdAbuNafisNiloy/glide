@@ -1035,6 +1035,8 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
     let mut fails_in_a_row = 0u32;
     let mut empty_rounds = 0u32;
     let mut markup_rounds = 0u32;
+    let mut drawing_rounds = 0u32;
+    let is_stroke = |a: &Action| matches!(a.kind.as_str(), "stroke" | "drag");
     let recent: Vec<String> = cx
         .sh
         .recent
@@ -1059,6 +1061,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
             return Err(anyhow!("Stopped after {main_calls} tries without finishing, to save calls. Try a more specific request."));
         }
         take_steering(cx, &mut notes);
+        let strokes_at_start = executed_actions.iter().filter(|a| is_stroke(a)).count();
         if !wait_until_clear(cx) {
             return Ok("Stopped".into());
         }
@@ -1361,6 +1364,20 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str, mut pre_obs: Option<Obs>)
             }
             force_image = true;
             notes = format!("{already}Your last reply had no actions. Plan concrete steps or set done.");
+            continue;
+        }
+        // A drawing is never provably "finished", so the model keeps adding
+        // strokes until the step cap. Two full drawing passes is the picture.
+        if executed_actions.iter().filter(|a| is_stroke(a)).count() >= strokes_at_start + 3 {
+            drawing_rounds += 1;
+            if drawing_rounds >= 2 {
+                if !executed_actions.is_empty() {
+                    crate::skills::record_success(goal, &executed_actions, cx.s.auto_learn_routines);
+                }
+                return Ok("Done drawing.".into());
+            }
+            notes = format!("{already}You have drawn the picture once. Add only missing details in ONE more burst and set done:true.");
+            force_image = true;
             continue;
         }
         // Plan ran out without `done`: ask cheap checker (text-only when a11y is rich!)

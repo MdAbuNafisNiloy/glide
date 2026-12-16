@@ -849,7 +849,7 @@ impl GlideApp {
                 return;
             }
         }
-        if ["stop", "stop it", "cancel", "never mind", "nevermind", "abort", "quit it"].contains(&l) {
+        if ["stop", "stop it", "cancel", "never mind", "nevermind", "abort", "quit it"].contains(&l) || is_stop_phrase(l) {
             self.stop();
             self.lines.push(Line::You(text));
             return;
@@ -895,10 +895,12 @@ impl GlideApp {
                 // a correction to the task under way
                 self.sh.steering.lock().unwrap().push(text);
             } else {
-                // a new task: do it right after this one
+                // a new command replaces the task under way: stop it and start this
+                // one as soon as it has wound down (Done("Stopped") runs the queue)
                 self.remember(&text);
+                self.stop();
                 self.queue.push_back(text);
-                self.lines.push(Line::Step("I'll do that next".into()));
+                self.lines.push(Line::Step("Switching to that".into()));
             }
             return;
         }
@@ -1157,6 +1159,7 @@ impl GlideApp {
                     self.first_step_said = true;
                     if self.s.speak_replies && (self.s.speak_progress || first) && !self.tts.speaking.load(Ordering::Relaxed) && self.last_progress_said.elapsed() > Duration::from_millis(900) && self.sh.pending_ok.lock().unwrap().is_none() {
                         self.say_out(&p.clone());
+                        self.spoke_this_task = true;
                         self.last_progress_said = Instant::now();
                     }
                     self.last_progress = p;
@@ -1173,7 +1176,15 @@ impl GlideApp {
                             self.reply_started_this_task = true;
                         }
                     }
-                    self.speak(&t);
+                    // While it works, talk once and then stay quiet: every spoken
+                    // line closes the mic, and the user must be able to cut in.
+                    if self.sh.busy.load(Ordering::SeqCst) && self.spoke_this_task {
+                        if self.s.follow_up_secs > 0 {
+                            self.follow_up_until = Some(Instant::now() + Duration::from_secs(self.s.follow_up_secs));
+                        }
+                    } else {
+                        self.speak(&t);
+                    }
                 }
                 Ev::Ask(q) => {
                     self.lines.push(Line::Glide(q.clone()));
@@ -3343,6 +3354,10 @@ fn heard_with_mode(text: &str, conf: f32, pending: bool, busy: bool, mode: Voice
     if ["stop", "stop it", "cancel", "never mind", "nevermind", "abort", "quit it", "stop stop"].contains(&l.as_str()) {
         return Some(l);
     }
+    // "stop drawing", "okay stop", "glide stop now", "that's enough": always a stop
+    if is_stop_phrase(&l) {
+        return Some("stop".into());
+    }
     if mode == VoiceMode::PushToTalk {
         // user explicitly held push-to-talk: accept any clear non-empty utterance
         return if conf >= 0.4 { Some(orig) } else { None };
@@ -3383,6 +3398,19 @@ fn heard_with_mode(text: &str, conf: f32, pending: bool, busy: bool, mode: Voice
         return Some(orig);
     }
     None
+}
+
+/// A short utterance that tells Glide to stop, however it's worded.
+fn is_stop_phrase(l: &str) -> bool {
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || words.len() > 5 {
+        return false;
+    }
+    const STOP: [&str; 6] = ["stop", "cancel", "abort", "halt", "enough", "freeze"];
+    const LEAD: [&str; 12] = ["okay", "ok", "glide", "hey", "please", "just", "now", "that's", "thats", "so", "alright", "no"];
+    // the stop word comes first, after at most two fillers ("okay glide stop")
+    let first = words.iter().position(|w| !LEAD.contains(w)).unwrap_or(words.len());
+    first < words.len() && first <= 2 && STOP.contains(&words[first])
 }
 
 /// Is this a correction to the running task rather than a new task?
@@ -4124,6 +4152,17 @@ fn is_card_worthy_done(m: &str) -> bool {
 #[cfg(test)]
 mod voice_tests {
     use super::*;
+    #[test]
+    fn stop_phrases_stop() {
+        for t in ["stop drawing", "okay stop", "glide stop now", "that's enough", "cancel that", "stop stop it"] {
+            assert!(is_stop_phrase(t), "{t}");
+            assert_eq!(heard(t, 0.5, false, true).as_deref(), Some("stop"), "{t}");
+        }
+        for t in ["don't stop", "open the bus stop map in firefox please", "draw a stop sign", "keep going"] {
+            assert!(!is_stop_phrase(t), "{t}");
+        }
+    }
+
     #[test]
     fn drops_junk_and_echo() {
         for j in ["them", "but", "nope", "lisa", "parameter", "watching", "uh huh"] {

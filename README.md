@@ -53,6 +53,15 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.7.2
+
+- **Listens while it works.** Glide says one line when a task starts and then stays quiet until it's done, so the mic is never shut while you talk.
+- **Stop means stop.** "stop drawing", "okay stop", "that's enough" and "cancel that" stop the task.
+- **New command, new task.** A new request mid-task replaces the running one instead of waiting in a queue.
+- **Drawings finish.** A drawing gets two passes and ends, instead of running until the step cap.
+- **No stuck mouse button.** A stroke always releases the button, even if it fails halfway.
+- Models that reject `reasoning_effort: none` now step to `minimal` before `low`.
+
 ## What's new in 0.6
 
 - **Much faster & snappier.** Lazy pixel capture (no screen grab when accessibility suffices), parallel speculative screen reading during routing, cached Linux AT-SPI lookups, Gemini `thinkingBudget: 0` fast mode, universal JSON mode with auto-fallback, clipboard-accelerated typing, sentence-streaming spoken answers, and subtle synthesized sound cues (earcons).

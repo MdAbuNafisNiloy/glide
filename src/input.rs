@@ -130,8 +130,21 @@ impl Input {
             _ => (35, 12.0, 6),
         };
         std::thread::sleep(Duration::from_millis(hold_ms));
+        // the button must come back up whatever happens mid-stroke, or the
+        // desktop looks frozen (every later click becomes a drag)
+        let moved = self.stroke_moves(x0, y0, &pts[1..], step_px, step_ms);
+        std::thread::sleep(Duration::from_millis(hold_ms));
+        mark();
+        let up = self.e.button(Button::Left, Direction::Release);
+        mark();
+        moved?;
+        up?;
+        Ok(())
+    }
+
+    fn stroke_moves(&mut self, x0: i32, y0: i32, rest: &[(i32, i32)], step_px: f64, step_ms: u64) -> Result<()> {
         let mut cur = (x0, y0);
-        for &(tx, ty) in &pts[1..] {
+        for &(tx, ty) in rest {
             let dist = (((tx - cur.0) as f64).powi(2) + ((ty - cur.1) as f64).powi(2)).sqrt();
             let segs = ((dist / step_px).ceil() as u32).clamp(1, 18);
             for i in 1..=segs {
@@ -146,10 +159,6 @@ impl Input {
             }
             cur = (tx, ty);
         }
-        std::thread::sleep(Duration::from_millis(hold_ms));
-        mark();
-        self.e.button(Button::Left, Direction::Release)?;
-        mark();
         Ok(())
     }
 
