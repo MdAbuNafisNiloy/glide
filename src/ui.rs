@@ -1763,7 +1763,7 @@ impl GlideApp {
             }
             let hk_ok = self.hotkey_err.is_none();
             let hdetail = match &self.hotkey_err {
-                None => format!("{} opens the command bar from anywhere", self.s.hotkey),
+                None => format!("{} opens the command bar from anywhere", pretty_key(&self.s.hotkey)),
                 Some(e) => e.clone(),
             };
             if status_row(ui, Some(hk_ok), "Hotkey", &hdetail, "Change") {
@@ -1809,10 +1809,11 @@ impl GlideApp {
                 }
             });
         }
+        let hk = pretty_key(&self.s.hotkey);
         card(ui, "Shortcuts", "", |ui| {
             egui::Grid::new("keys-help").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 for (k, what) in [
-                    (self.s.hotkey.as_str(), "Open or close the command bar"),
+                    (hk.as_str(), "Open or close the command bar"),
                     ("Enter", "Send a task, or approve a review"),
                     ("Up / Down", "Pick a recent task or idea"),
                     ("Esc  Esc", "Stop the task under way"),
@@ -2724,6 +2725,11 @@ fn status_row(ui: &mut egui::Ui, ok: Option<bool>, title: &str, detail: &str, bu
         }
     });
     clicked
+}
+
+/// "ctrl+space" -> "Ctrl+Space".
+fn pretty_key(k: &str) -> String {
+    k.split('+').map(|p| capitalize(p.trim())).collect::<Vec<_>>().join("+")
 }
 
 /// A key name drawn like a key on a keyboard.
