@@ -60,6 +60,8 @@ small orb waits at the top of your screen.
 - **New command, new task.** A new request mid-task replaces the running one instead of waiting in a queue.
 - **Drawings finish.** A drawing gets two passes and ends, instead of running until the step cap.
 - **No stuck mouse button.** A stroke always releases the button, even if it fails halfway.
+- **Silent by default.** It listens, shows text and acts; turn voice replies back on in Settings → Voice.
+- **Plays the first match.** "Play X" opens YouTube videos-only results and plays the first one, no re-searching.
 - Models that reject `reasoning_effort: none` now step to `minimal` before `low`.
 
 ## What's new in 0.6

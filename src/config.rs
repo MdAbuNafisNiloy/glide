@@ -370,7 +370,7 @@ impl Default for Settings {
             stt_model_dir: String::new(),
             tts_engine: TtsEngine::System,
             piper_voice: "en_US-lessac-medium".into(),
-            speak_replies: true,
+            speak_replies: false,
             tts_rate: 1.1,
             cloud_voice_provider: "openai".into(),
             cloud_voice_model: "gpt-4o-mini-tts".into(),
@@ -403,7 +403,7 @@ impl Default for Settings {
 pub const DEFAULT_VOICE_STYLE: &str = "A calm, quick, confident AI assistant with a dry wit. Crisp diction, brisk pace, warm but never chatty.";
 
 /// Bumped when a release changes defaults that existing settings files should pick up.
-pub const SETTINGS_VERSION: u32 = 6;
+pub const SETTINGS_VERSION: u32 = 7;
 
 pub fn config_dir() -> PathBuf {
     if let Ok(p) = std::env::var("GLIDE_HOME") {
@@ -525,6 +525,11 @@ impl Settings {
                     }
                 }
             }
+        }
+        if s.settings_version < 7 {
+            // Glide 0.7.2: silent by default. It listens, shows text and acts;
+            // talking closes the mic and slows everything down.
+            s.speak_replies = false;
         }
         if s.settings_version < SETTINGS_VERSION {
             // Glide 0.7.1: switch to Fastest (300+ cpm) by default.
