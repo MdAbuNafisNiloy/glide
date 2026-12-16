@@ -869,12 +869,12 @@ impl GlideApp {
                     _ => {}
                 }
             }
+            self.lines.push(Line::You(text.clone()));
+            self.remember(&text);
             if let Some(lv) = &self.live {
-                self.lines.push(Line::You(text.clone()));
-                self.remember(&text);
                 lv.send_text(text);
-                return;
             }
+            return;
         }
         self.lines.push(Line::You(text.clone()));
         if self.sh.busy.load(Ordering::SeqCst) {

@@ -429,7 +429,6 @@ fn run_live_loop(
             let go_away_due = go_away_at.map(|t| t.elapsed() >= Duration::from_secs(6) || !speaking.load(Ordering::Relaxed)).unwrap_or(false);
             if setup_done && (near_limit || go_away_due) {
                 crate::log::info("live: proactively rotating WebSocket with sessionResumption handle");
-                need_reconnect = true;
                 break;
             }
 

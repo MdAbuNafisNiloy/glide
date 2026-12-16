@@ -2301,6 +2301,7 @@ pub fn run_burst_actions(
         tx: tx.clone(),
         notify: notify.clone(),
         input,
+        last_said: String::new(),
     };
     let mut obs = observe_fast(&cx);
     let mut stale = false;
