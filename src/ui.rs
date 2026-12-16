@@ -2567,7 +2567,10 @@ fn heard(text: &str, conf: f32, pending: bool, busy: bool) -> Option<String> {
     if busy {
         // live mode: while it works, any clear sentence is a correction or the next task
         const LEAD: [&str; 10] = ["no", "wait", "actually", "instead", "use", "try", "also", "then", "not", "make"];
-        if words.first().map(|w| LEAD.contains(w)).unwrap_or(false) || verb || (words.len() >= 3 && conf >= 0.7) {
+        // or spoken to Glide: a request ("can you", "please", "hey glide") rather than narration it overheard
+        const ASK: [&str; 8] = ["please", "glide", "hey", "can", "could", "don't", "dont", "go"];
+        let asked = words.iter().take(3).any(|w| ASK.contains(w));
+        if words.first().map(|w| LEAD.contains(w)).unwrap_or(false) || verb || (asked && words.len() >= 2 && conf >= 0.6) {
             return Some(orig);
         }
         return None;
@@ -3235,6 +3238,9 @@ mod voice_tests {
         assert!(heard("stop", 0.8, false, true).is_some());
         assert!(heard("but", 0.9, false, true).is_none());
         assert!(heard("trying to dismiss the lock screen prompt", 0.9, false, true).is_none());
+        // while working, a request spoken to it gets through
+        assert!(heard("can you use chrome instead", 0.8, false, true).is_some());
+        assert!(heard("please close that tab", 0.8, false, true).is_some());
         // Glide's own sentence coming back through the mic
         assert!(echo("your task just says hello what would you like me to know", "Hi! Your task just says \"hello\" — what would you like me to do?"));
         assert!(echo("the screen is still the lock screen asking for nine always password and i can't type or bypass password", "The screen is still the lock screen asking for Sam's password, and I can't type or bypass passwords."));
