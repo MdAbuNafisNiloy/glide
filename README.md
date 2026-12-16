@@ -53,6 +53,10 @@ small orb waits at the top of your screen.
   </tr>
 </table>
 
+## What's new in 0.7.4
+
+- **Live clicks land where it points.** Gemini Live was never told what coordinates to use, so its clicks landed off screen or on the panel. It now points on Gemini's own 0-1000 grid over the screen, and Glide converts that to real pixels.
+
 ## What's new in 0.7.3
 
 - **Starts before you finish talking.** Say "open gmail and write a mail to Sam": Gmail is already opening while you're still saying the rest, and the task picks up that same tab instead of opening another one. Works with Live and with the local recognizer.

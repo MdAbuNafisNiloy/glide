@@ -2492,6 +2492,34 @@ pub fn screen_summary_for_live(s: &Settings) -> String {
 
 /// Execute a burst of 1..25 actions directly from a Gemini Live tool call (`act_burst`),
 /// reusing Glide's Input, Overlay, and Two-Stage Safety stack at full speed.
+/// Map an action's 0-1000 grid coordinates to screen pixels.
+fn from_grid(a: &Action, w: f64, h: f64) -> Action {
+    let mut a = a.clone();
+    let gx = |v: f64| (v.clamp(0.0, 1000.0) * w / 1000.0).round();
+    let gy = |v: f64| (v.clamp(0.0, 1000.0) * h / 1000.0).round();
+    a.x = a.x.map(gx);
+    a.y = a.y.map(gy);
+    a.x2 = a.x2.map(gx);
+    a.y2 = a.y2.map(gy);
+    if let Some(pts) = a.points.as_mut() {
+        for p in pts.iter_mut() {
+            *p = [gx(p[0]), gy(p[1])];
+        }
+    }
+    a
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+    #[test]
+    fn grid_maps_to_pixels() {
+        let a: Action = serde_json::from_str(r#"{"do":"click","x":500,"y":1000}"#).unwrap();
+        let b = from_grid(&a, 1440.0, 810.0);
+        assert_eq!((b.x, b.y), (Some(720.0), Some(810.0)));
+    }
+}
+
 pub fn run_burst_actions(
     s: &Settings,
     sh: &Arc<Shared>,
@@ -2510,6 +2538,12 @@ pub fn run_burst_actions(
         web_win: None,
     };
     let mut obs = observe_fast(&cx);
+    // Live points in Gemini's own 0-1000 grid over the whole screen: turn it
+    // into real pixels here, so a click never lands off screen or on the panel
+    obs.scale = 1.0;
+    obs.crop = None;
+    let (sw, shh) = obs.screen;
+    let actions: Vec<Action> = actions.iter().map(|a| from_grid(a, sw as f64, shh as f64)).collect();
     let mut stale = false;
     let mut typed_before = false;
     let mut log = vec![];

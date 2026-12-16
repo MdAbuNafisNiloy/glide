@@ -165,7 +165,9 @@ Rules:\n\
 3. OUTPUT CARD: Whenever the user asks you to show, write, color, resize, bold, underline, pin, score, or clear text on screen, call `update_output` immediately.\n\
 4. COMPLEX TASKS: For long multi-app workflows, call `delegate_task` so Glide's background planner executes it at full speed while you remain live to steer (`steer_task`) or halt (`stop_task`).\n\
 5. INSPECT: Call `get_screen_info` whenever you need exact accessibility element IDs, coordinates, active window title, or clock time.\n\
-6. CONCISE: Keep spoken/text replies super short, warm, and direct."
+6. CONCISE: Keep spoken/text replies super short, warm, and direct.\n\
+7. COORDINATES: every x, y, x2, y2 and stroke point in act_burst is on a 0-1000 grid over the WHOLE screen ((0,0) top-left, (1000,1000) bottom-right), the same way you point at things in an image. To click an element from get_screen_info, use its \"id\" instead of coordinates.\n\
+8. Act only on clear requests said to you. One wrong click costs more than a second of waiting."
     );
     let mem = crate::memory::prompt_block(400);
     if !mem.is_empty() {
@@ -214,7 +216,7 @@ Rules:\n\
                             "properties": {
                                 "actions_json": {
                                     "type": "STRING",
-                                    "description": "JSON array of action objects, e.g. [{\"do\":\"key\",\"keys\":\"left,up,right,down\",\"repeat\":4,\"interval_ms\":35}] or [{\"do\":\"click\",\"target\":\"Play\"}]"
+                                    "description": "JSON array of action objects, e.g. [{\"do\":\"key\",\"keys\":\"left,up,right,down\",\"repeat\":4,\"interval_ms\":35}] or [{\"do\":\"click\",\"target\":\"Play\"}] or [{\"do\":\"click\",\"x\":512,\"y\":300}]. x/y are on a 0-1000 grid over the whole screen."
                                 },
                                 "reason": {
                                     "type": "STRING",
