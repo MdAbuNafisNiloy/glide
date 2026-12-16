@@ -88,9 +88,9 @@ impl KeyStore {
                 };
             }
         }
-        // Environment variables like NUVRA_KEY_META=sk-... are added (not saved).
+        // Environment variables like GLIDE_KEY_META=sk-... are added (not saved).
         for (k, v) in std::env::vars() {
-            if let Some(id) = k.strip_prefix("NUVRA_KEY_") {
+            if let Some(id) = k.strip_prefix("GLIDE_KEY_") {
                 let id = id.to_lowercase().replace('_', "-");
                 let list = ks.providers.entry(id).or_default();
                 for part in v.split(',') {

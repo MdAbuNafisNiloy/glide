@@ -1,4 +1,13 @@
-# What was and wasn't tested (0.3.0)
+# What was and wasn't tested
+
+## 0.4.0 (Glide)
+- Every push is compiled and unit-tested on Linux, and compiled on Windows, by
+  GitHub Actions. The README screenshots are taken from that Linux build running
+  under Xvfb (no compositor, so without the glass look).
+- Not yet tried on a real desktop: the new command bar suggestions and arrow
+  keys, the Settings sidebar and Overview checklist, the Windows installer.
+
+## 0.3.0 (as Nuvra)
 
 Nuvra was built and tested on a Linux test machine (Xvfb, Openbox, picom
 compositor, GTK test form, AT-SPI) against a local mock AI server. No paid API

@@ -1,212 +1,229 @@
-# Nuvra
+<div align="center">
 
-(Formerly Glide. The name comes from *nuvola*, Italian for cloud.)
+<img src="assets/icon-256.png" width="112" alt="Glide logo">
 
-A small, fast assistant that uses your computer for you. You talk (or type), it
-opens apps and websites, clicks, types and scrolls, and talks back. It runs on
-Linux Mint (and other Debian/Ubuntu-based Linux) and Windows 10/11, is written
-in Rust, and works with whatever AI provider you choose.
+# Glide
 
-Speech recognition and the voice run on your own computer (English only, small
-models). Only the "thinking" goes to an AI provider, and Nuvra works hard to
-keep those calls few and small.
+**Talk or type. Glide uses your computer for you.**
 
-## What's new in 0.3.0
+An open-source, voice-driven computer-use assistant for Linux and Windows.
+Bring your own AI model; speech stays on your machine.
 
-- **New name.** Glide is now Nuvra. Your old settings, keys and voice files
-  move over by themselves the first time Nuvra starts.
-- **A little cloud at the top centre of the screen.** When Nuvra is idle you
-  see only a small white cloud and a slim "Listening" chip under it. What you
-  say appears in the chip word by word.
-- **A slim task bar while it works.** It shows a timer ring, a voice wave, your
-  task in bold, the current step ("Step 2 · Clicking OK"), a Voice / Type
-  switch and a red Stop button (or press Esc twice). After "Done" it shrinks
-  back to the cloud with a smooth animation.
-- **A review card before anything risky.** Before it sends, posts, pays,
-  deletes or installs, Nuvra pauses and shows a card under the bar: what it
-  would press, what that does, which window, and a small picture of the exact
-  button outlined in amber. Choose **Approve (Enter)**, **Do it myself** or
-  **Cancel (Esc)**, or answer out loud.
-- **Password prompts and lock screens** show a small "Paused" card. That part is
-  yours; Nuvra carries on once it's closed.
-- **Typing only when you want it.** Click the cloud (or press Ctrl+Space) and the
-  bar opens with a text box. Enter sends it.
-- **Themes.** Cloud (white) is the default. Settings → Theme also has Midnight
-  glass, Pastel and High contrast. Themes change colours only; everything stays
-  in the same place.
-- **A new Settings window** ("control center") with tabs for Models, Keys,
-  Voice, Behavior, Theme and Usage, and a cloud app icon.
+[![Build](https://github.com/MdAbuNafisNiloy/glide/actions/workflows/build.yml/badge.svg)](https://github.com/MdAbuNafisNiloy/glide/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/MdAbuNafisNiloy/glide?color=7c5cff)](https://github.com/MdAbuNafisNiloy/glide/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22d3ee)](LICENSE)
+![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-4f7bff)
 
-## Earlier, in 0.2.0
+[Download](#install) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Build from source](#build-from-source)
 
-- Its own blue pointer while it works, so you can see where it clicks.
-- One voice download (the English speech model, about 40 MB). The reply voice
-  uses your system voice.
-- Starts as soon as you finish speaking, and queues what you say while busy.
-- It doesn't hear itself, and ignores mumbles and filler words.
-- No runaway loops: it stops after 3 failed steps in a row, after two rounds
-  with nothing to do, or at the step limit, and tells you why.
-- Models that answer in tool-call markup (like DeepSeek's DSML) are read
-  correctly.
-- Nuvra blanks itself out of screenshots, so the model never clicks it.
+<img src="docs/screenshots/command.png" width="720" alt="The Glide command bar with recent tasks and suggestions">
+
+</div>
+
+---
+
+## What it does
+
+Say *"open YouTube and search lo-fi music"*, *"reply to the last WhatsApp
+message saying I'll be late"* or *"turn the volume up"*. Glide opens apps and
+websites, clicks, types and scrolls, and tells you what it's doing, while a
+small orb waits at the top of your screen.
+
+- **Voice or keyboard.** Speech recognition runs locally (Vosk, English). Press
+  **Ctrl+Space** anywhere for the command bar, or say *"hey Glide, …"*.
+- **Any AI provider.** OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter,
+  Groq, Mistral, xAI, Together, Fireworks, Cerebras, OpenCode Go, Meta, or a
+  local model through **Ollama** or **LM Studio**. Any OpenAI-compatible
+  endpoint works too.
+- **Fast and cheap by design.** Simple commands run with no model at all. The
+  screen is read as text (accessibility tree) before any screenshot is sent, and
+  one model call plans several steps.
+- **Safe by default.** Glide stops and shows you a review card, with a picture
+  of the exact button, before it sends, posts, pays, deletes or installs
+  anything. It never types passwords and waits at lock screens.
+- **You stay in charge.** Move your mouse and it pauses. Press **Esc twice** and
+  it stops. There's a daily spending cap.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/settings.png" alt="Settings overview with the setup checklist"><br><sub><b>Settings → Overview.</b> A setup checklist, today's spend, recent tasks and shortcuts.</sub></td>
+    <td width="50%"><img src="docs/screenshots/activity.png" alt="The activity list of a finished task"><br><sub><b>Activity.</b> Every step of the current task, with Copy and Clear.</sub></td>
+  </tr>
+</table>
+
+## What's new in 0.4
+
+- **New name and look.** Nuvra is Glide again, with a new paper-plane logo, a
+  violet-to-cyan orb in place of the cloud, and a new default **Glide dark**
+  theme (Daylight, Pastel and High contrast are still there).
+- **A smarter command bar.** Open it with Ctrl+Space or a click on the orb.
+  Your recent tasks and a few ideas appear under it, filtered as you type.
+  Pick one with **↑ / ↓** and **Enter**.
+- **Task history.** Recent tasks are kept on your computer (`history.txt`) so you
+  can run them again in one click. You can clear it from Settings.
+- **Settings, redesigned.** Settings now has a sidebar and a new **Overview**
+  page: a checklist (AI key, speech model, microphone, hotkey) with one-click
+  fixes, today's spend against your cap, recent tasks, and a shortcuts card.
+  It opens on its own the first time you start Glide.
+- **API keys page.** Search the providers. The ones you use are listed first.
+- **Activity.** Copy the whole task log as text, or clear it.
+- **Installers.** A `.deb` for Debian, Ubuntu and Mint, plus a Windows
+  installer and a portable zip, all built by GitHub Actions.
+- Old Nuvra settings, keys and voice files move over by themselves on first start.
 
 ## Install
 
-**Linux Mint / Debian / Ubuntu**
+Get the latest files from **[Releases](https://github.com/MdAbuNafisNiloy/glide/releases/latest)**.
+
+**Linux Mint / Ubuntu / Debian (x64)**
+
+```bash
+sudo apt install ./glide_0.4.0-1_amd64.deb
+```
+
+Then open **Glide** from the menu, or run `glide`.
+
+**Windows 10 / 11 (x64)**
+
+- **Installer:** run `Glide-Setup-0.4.0-x64.exe`. It doesn't need admin rights,
+  and it can start Glide when you sign in.
+- **Portable:** unzip `Glide-0.4.0-windows-x64-portable.zip` anywhere and run `glide.exe`.
+
+The builds aren't code-signed yet, so Windows SmartScreen may warn you. Choose
+*More info → Run anyway*.
+
+## Quick start
+
+1. **Add a key.** Glide opens **Settings → Overview** on first start. Click
+   **Add key**, pick your provider and paste a key. You can add several; Glide
+   rotates through them and rests one that hits a rate limit.
+   *No key?* Use Ollama or LM Studio locally, or try commands like
+   "open firefox" that need no model.
+2. **Pick models** in **Settings → Models**:
+   - **Main model** plans the steps (for example a GPT, Gemini or Claude
+     model, `deepseek-chat`, or a local model).
+   - **Decision model** (optional) is a cheap, fast model that checks each step
+     and finds buttons, so the main model is called less often.
+   - **Refresh** lists the models a provider offers. Model names are free text,
+     so new models work the day they come out.
+3. **Turn on voice.** Click **Download** next to *Speech model* (about 40 MB,
+   once), then talk. Or just press **Ctrl+Space** and type.
+
+## Using Glide
+
+| | |
+|---|---|
+| **The orb** | Click it to open the command bar, drag it to move it, right-click for Activity, the mic, Settings and Quit. |
+| **Ctrl+Space** | Opens or closes the command bar from anywhere. You can change it in Behavior. |
+| **↑ / ↓, Enter** | Pick a recent task or idea under the command bar. |
+| **While it works** | Keep talking to change things ("use Brave instead"). Say *stop*, press **Stop**, or press **Esc twice**. |
+| **Your mouse moves** | Glide pauses until you're done. |
+| **Review card** | Before anything risky: **Approve (Enter)**, **Do it myself**, or **Cancel (Esc)**. You can also answer out loud. |
+| **Lock screen / password prompt** | Glide waits. Passwords are always yours to type. |
+
+## How it works
 
 ```
-sudo apt install ./nuvra_0.3.0_amd64.deb
+ you ──voice/text──▶ local commands ──(no model needed)──▶ done
+                         │
+                         ▼
+               read the screen as text  ──thin?──▶ small JPEG screenshot
+                         │
+                         ▼
+              main model plans N steps  ◀──── only when something went wrong
+                         │
+                         ▼
+        act (click / type / scroll) ──▶ decision model: "is it on screen now?"
 ```
 
-Then open **Nuvra** from the menu, or run `nuvra` in a terminal.
+- **No model for simple things:** "open firefox", "go to github", "search
+  YouTube for X", "new tab", "volume up", "scroll down", "type …".
+- **Text before pixels:** the buttons and fields of the active window are read
+  through accessibility (AT-SPI on Linux, UI Automation on Windows). That costs
+  a few hundred tokens; a screenshot is sent only when needed, and never twice
+  for an unchanged screen.
+- **One call, many steps:** the plan streams in, and Glide starts on step 1
+  while the rest arrives.
+- **Prompt caching:** the system prompt never changes, so providers that
+  cache prompts charge less.
+- **Daily cap:** $1 by default. Fill in model prices in **Usage** to make it accurate.
 
-**Windows 10/11**
+## Privacy
 
-Unzip `nuvra-windows-x64.zip` anywhere (for example `C:\Nuvra`) and run
-`nuvra.exe`. Keep the four `.dll` files next to it (they are the speech
-library). No installer and no extra runtime are needed. Windows may show a
-SmartScreen warning because the file isn't signed: choose *More info → Run anyway*.
-
-## First run
-
-1. Open **Settings → Keys**, open your provider and paste a key (Ctrl+V or right-click → Paste), then Add key and Save.
-   You can add several keys per provider; Nuvra rotates through them and rests
-   any key that hits a rate limit (429), runs out of credit (402) or is
-   rejected (401/403).
-2. Open **Settings → Models** and choose:
-   - **Main model**: plans the steps. Example: provider *Meta Model API*,
-     model `muse-ember-1.1`; or *OpenCode Go* with a model from its list.
-   - **Decision model**: a cheap, fast yes/no and multiple-choice model that
-     checks each step and finds buttons. Choose its format (OpenAI Decisions or
-     Gemini Decisions) and model, e.g. Gemini `gemini-decision-1` or OpenAI
-     `gpt-6-luna`. Choose *Off* to let the main model do everything.
-   - Press **Fetch list** to see the models a provider offers. Model names are
-     free text, so new models work the day they come out.
-3. Click the cloud and turn the microphone on (or press **Ctrl+Space**). The first
-   time, Nuvra downloads the English speech model `vosk-model-small-en-us-0.15`
-   (about 40 MB) from `alphacephei.com`, once. That's the only download. It goes
-   to `~/.local/share/nuvra/voice` (Linux) or `%LOCALAPPDATA%\Nuvra\voice`
-   (Windows). The reply voice is your system voice (speech-dispatcher on Linux,
-   the built-in Windows voice), so it needs nothing extra.
-4. Press **Save**.
-
-## Using it
-
-- **The cloud**: click it to open the text box. Drag it to move it.
-  Right-click it for Show the steps, Mute, Settings and Quit.
-- **Ctrl+Space** (anywhere): open or close the text box.
-- **On the task bar**: the timer ring at the left turns the mic on or off,
-  Voice / Type switches between talking and typing, the up arrow shows the
-  steps, the menu icon opens Settings, Stop stops.
-- Just say or type what you want: "open YouTube and search lo-fi music",
-  "reply to the last WhatsApp message saying I'll be late", "turn the volume up",
-  "show me where the Wi-Fi settings are".
-- While it works you can keep talking to add or change something ("use Brave
-  instead"). Say **"stop"**, press **Stop**, or press **Esc twice** quickly to stop.
-- Move your mouse or type yourself and Nuvra pauses until you stop.
-- Before anything that sends a message, posts, pays, buys, deletes or can't
-  be undone, Nuvra shows the review card: **Approve**, **Do it myself** or **Cancel** (or say yes / no).
-- If your screen locks or a password prompt opens, Nuvra waits. Passwords,
-  sign-ins and lock screens are always yours to type.
-- **Settings → Behavior**: action speed (Deliberate, Balanced, Fast), daily
-  spending cap, terminal commands, screenshot size, custom instructions are in
-  **Models**.
-- Settings shows today's spend at the bottom. Fill in your models' prices
-  in **Settings → Usage** so it's accurate.
-
-## Why it's fast and cheap
-
-- **No model at all** for simple things: "open firefox", "go to github",
-  "search YouTube for X", "new tab", "volume up", "scroll down", "type …" run
-  instantly on your computer. "Open Spotify and then play my liked songs" runs
-  the first half locally and sends only the rest to the model.
-- **Reads the screen as text first.** Nuvra lists the buttons and fields of
-  the active window (accessibility tree), which is a few hundred tokens instead
-  of a screenshot. A small JPEG is sent only when that list is thin, when a
-  step failed, or when the model asks to look. An unchanged screen is never
-  sent twice.
-- **One call plans many steps.** The main model returns a whole plan; Nuvra
-  starts the first step while the rest is still streaming in.
-- **Decision model checks the work.** After a step with an expected result,
-  the decision model answers "is this now on screen?" (fractions of a cent,
-  ~0.2 s). The main model is only called again if something went wrong. The
-  decision model also picks the right button from the list, and can narrow a
-  point on screen with three quick multiple-choice questions when nothing is
-  labelled.
-- **Plain questions skip the screen.** "What's 15% of 80?" goes straight to an
-  answer with no screenshot.
-- The system prompt never changes between calls, so providers that cache
-  prompts (OpenAI, Anthropic, Gemini, DeepSeek, OpenCode Go) charge less for it.
-- A daily cap (default $1) stops tasks before they cost more than you want.
-
-## Providers
-
-Built in (add more with *Add OpenAI-compatible provider*):
-
-| Provider | Format | Notes |
-|---|---|---|
-| Meta Model API | OpenAI | `https://api.meta.ai/v1`, `muse-ember-1.1`, `muse-spark-1.1` |
-| OpenCode Go | OpenAI + Decisions | `https://opencode.ai/inference/go/v1`; decisions at `/openai/v1/decisions` |
-| OpenAI | OpenAI + Decisions | decisions model `gpt-6-luna` |
-| Anthropic | Anthropic | prompt caching on |
-| Google Gemini | Gemini + Decisions | decisions model `gemini-decision-1` |
-| OpenRouter, Groq, DeepSeek, Mistral, xAI, Together, Fireworks, Cerebras | OpenAI | |
-| Ollama, LM Studio | OpenAI | local, no key |
-
-Keys can also come from environment variables:
-`NUVRA_KEY_META=key1,key2`, `NUVRA_KEY_OPENCODE_GO=...` (provider id in
-capitals, dashes as underscores).
-
-## Where things are kept
+- Speech recognition and the reply voice run **on your computer**.
+- Only the planning goes to the AI provider **you** choose, or stays local with
+  Ollama or LM Studio.
+- Glide hides itself from its own screenshots.
+- Keys live in `keys.toml`, readable only by you (encrypted with your Windows
+  login on Windows). Anything that looks like a key is masked in the log.
 
 | | Linux | Windows |
 |---|---|---|
-| Settings | `~/.config/nuvra/settings.toml` | `%APPDATA%\Nuvra\settings.toml` |
-| Keys | `~/.config/nuvra/keys.toml` (only you can read it) | `%APPDATA%\Nuvra\keys.toml` (encrypted with your Windows login) |
-| Log, usage, voice files | `~/.local/share/nuvra/` | `%LOCALAPPDATA%\Nuvra\` |
+| Settings and keys | `~/.config/glide/` | `%APPDATA%\Glide\` |
+| Log, usage, history, voice | `~/.local/share/glide/` | `%LOCALAPPDATA%\Glide\` |
 
-Keys are never written to the log; anything that looks like a key is masked.
+Keys can also come from environment variables: `GLIDE_KEY_OPENAI=key1,key2`
+(the provider id in capitals, with dashes as underscores).
 
-## Tips for Linux Mint
+## Tips for Linux
 
-- Cinnamon on X11 (the default) works best. On a Wayland session, clicking and
-  typing depend on XWayland and screenshots use `grim` or `gnome-screenshot`.
-- Chrome, Brave and other Chromium browsers only expose their buttons to
-  accessibility when started with `--force-renderer-accessibility`. Without it
-  Nuvra still works but sends screenshots more often (costs a bit more).
-  Firefox, GTK and Qt apps work as is.
-- The cloud and bar are see-through glass when a compositor is running (Cinnamon has one).
-  You can turn the glass off in **Settings → Theme**.
+- Cinnamon, GNOME or KDE on **X11** work best. On Wayland, clicking and typing
+  go through XWayland, and screenshots need `grim` or `gnome-screenshot`.
+- Chromium-based browsers only expose their buttons when started with
+  `--force-renderer-accessibility`. Without it Glide still works but sends
+  screenshots more often. Firefox, GTK and Qt apps work as they are.
+- The orb and bar are see-through glass when a compositor is running. You can
+  turn this off in **Appearance**.
 
 ## Command line
 
 ```
-nuvra                     start Nuvra (the cloud)
-nuvra run "<task>"        do a task from the terminal
-nuvra selftest            check screen, input, accessibility, voice and keys
-nuvra elements            list buttons and fields Nuvra sees in the active window
-nuvra windows | apps      list windows / apps Nuvra can open
-nuvra listen              print what the microphone hears
-nuvra say "<text>"        test the voice
-nuvra download-voice      fetch the speech model
+glide                     start Glide (the orb)
+glide run "<task>"        do a task from the terminal
+glide selftest            check screen, input, accessibility, voice and keys
+glide elements            list the buttons and fields Glide sees in the active window
+glide windows | apps      list windows / apps Glide can open
+glide listen              print what the microphone hears
+glide say "<text>"        test the voice
+glide download-voice      fetch the speech model
 ```
 
 ## Testing without spending anything
 
-`nuvra-mock` is a fake model server included in the source. Run it, then add a
+`glide-mock` is a fake model server that ships with Glide. Start it, then add a
 provider with base URL `http://127.0.0.1:8787/v1` and decisions URL
-`http://127.0.0.1:8787/v1/decisions`, no key. Every request Nuvra makes is
-printed with its size, so you can see exactly what would be sent.
+`http://127.0.0.1:8787/v1/decisions`, and no key. It prints every request with
+its size, so you can see exactly what Glide would send.
 
-## Building from source
+## Build from source
 
-```
+You don't have to build it yourself: every push is built by
+[GitHub Actions](.github/workflows/build.yml), and a `v*` tag publishes a release.
+To build locally:
+
+```bash
 # Linux
 sudo apt install build-essential pkg-config libx11-dev libxtst-dev libxi-dev \
-  libxrandr-dev libxkbcommon-dev libasound2-dev libdbus-1-dev
+  libxrandr-dev libxkbcommon-dev libasound2-dev libdbus-1-dev libxdo-dev
 cargo build --release
+cargo install cargo-deb && cargo deb      # optional: make a .deb
 
-# Windows .exe from Linux
-rustup target add x86_64-pc-windows-gnu && sudo apt install mingw-w64
-cargo build --release --target x86_64-pc-windows-gnu
+# Windows (MSVC toolchain)
+cargo build --release
 ```
+
+The logo lives in [`assets/logo.svg`](assets/logo.svg).
+[`assets/make_icons.py`](assets/make_icons.py) renders the PNG and `.ico`
+files (it needs Pillow).
+
+## Contributing
+
+Issues and pull requests are welcome, especially from people testing on
+real hardware: Windows, Wayland, other desktops, microphones and providers.
+[TESTING.md](TESTING.md) lists what has and hasn't been tested yet.
+
+## License
+
+[MIT](LICENSE) © Glide contributors

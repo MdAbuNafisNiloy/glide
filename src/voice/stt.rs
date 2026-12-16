@@ -1,4 +1,4 @@
-//! Live speech-to-text with Vosk (loaded at runtime, so Nuvra starts and works
+//! Live speech-to-text with Vosk (loaded at runtime, so Glide starts and works
 //! without it). Audio comes from the default microphone through cpal, is mixed
 //! to mono and resampled to 16 kHz, and is fed to the recognizer on its own
 //! thread. Partial words arrive about every 100 ms.
@@ -119,7 +119,7 @@ pub fn ready(model_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Test microphone: lines appended to the file at NUVRA_TEST_HEAR ("text" or
+/// Test microphone: lines appended to the file at GLIDE_TEST_HEAR ("text" or
 /// "text|0.8") arrive as finished phrases, exactly as Vosk would deliver them,
 /// and are lost while the mic is muted, just like real audio.
 pub fn start_scripted(path: std::path::PathBuf, notify: Arc<dyn Fn() + Send + Sync>) -> Listener {
@@ -242,7 +242,7 @@ fn recognize(dir: std::path::PathBuf, arx: Receiver<Vec<i16>>, tx: Sender<Heard>
     let mut last_partial = String::new();
     while !stop.load(Ordering::Relaxed) {
         if reset.swap(false, Ordering::SeqCst) {
-            // drop half-heard audio (e.g. Nuvra's own voice) and anything queued
+            // drop half-heard audio (e.g. Glide's own voice) and anything queued
             while arx.try_recv().is_ok() {}
             if let Some(r) = v.reset {
                 unsafe { r(rec) };

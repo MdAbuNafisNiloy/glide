@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Nuvra: a light, fast, voice-driven computer-use assistant.
+//! Glide: an open-source, voice-driven computer-use assistant.
 
 mod a11y;
 mod agent;
@@ -25,20 +25,20 @@ use anyhow::Result;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-const HELP: &str = "Nuvra - voice computer use
+const HELP: &str = "Glide - voice computer use
 
 Usage:
-  nuvra                     open the Nuvra panel (default)
-  nuvra run \"<task>\"        do a task from the terminal and print what happens
-  nuvra shot <file.png>     save a screenshot
-  nuvra windows             list open windows
-  nuvra elements            list buttons and fields in the active window
-  nuvra apps                list apps Nuvra can open
-  nuvra say \"<text>\"        speak with the configured voice
-  nuvra listen              print what the microphone hears (Ctrl+C to stop)
-  nuvra download-voice      download the local speech files
-  nuvra selftest            check screen, input, accessibility, voice and keys
-  nuvra version
+  glide                     open the Glide panel (default)
+  glide run \"<task>\"        do a task from the terminal and print what happens
+  glide shot <file.png>     save a screenshot
+  glide windows             list open windows
+  glide elements            list buttons and fields in the active window
+  glide apps                list apps Glide can open
+  glide say \"<text>\"        speak with the configured voice
+  glide listen              print what the microphone hears (Ctrl+C to stop)
+  glide download-voice      download the local speech files
+  glide selftest            check screen, input, accessibility, voice and keys
+  glide version
 
 Settings: {CONFIG}
 Data and log: {DATA}
@@ -66,13 +66,13 @@ fn main() {
         Some("run") => run_cli(&args[1..].join(" ")),
         Some("shot") => {
             let f = screen::capture();
-            f.and_then(|f| screen::save_png(&f, std::path::Path::new(args.get(1).map(|s| s.as_str()).unwrap_or("nuvra-shot.png"))))
+            f.and_then(|f| screen::save_png(&f, std::path::Path::new(args.get(1).map(|s| s.as_str()).unwrap_or("glide-shot.png"))))
         }
         Some("icon") => {
             // writes the app icon as a PNG (used for packaging)
             let n: u32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(256);
-            let img = image::RgbaImage::from_raw(n, n, cloud_icon(n)).ok_or_else(|| anyhow::anyhow!("bad icon"));
-            img.and_then(|i| Ok(i.save(args.get(1).map(|s| s.as_str()).unwrap_or("nuvra.png"))?))
+            let img = image::RgbaImage::from_raw(n, n, logo_rgba(n)).ok_or_else(|| anyhow::anyhow!("bad icon"));
+            img.and_then(|i| Ok(i.save(args.get(1).map(|s| s.as_str()).unwrap_or("glide.png"))?))
         }
         Some("windows") => {
             for w in wm::list() {
@@ -128,7 +128,7 @@ fn main() {
         }
         Some("selftest") => selftest(),
         Some("version") | Some("--version") => {
-            println!("nuvra {}", env!("CARGO_PKG_VERSION"));
+            println!("glide {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Some(_) => {
@@ -155,8 +155,8 @@ fn gui() -> Result<()> {
     let _ = m;
     let (w, h) = ui::start_size();
     let mut vb = eframe::egui::ViewportBuilder::default()
-        .with_title("Nuvra")
-        .with_app_id("nuvra")
+        .with_title("Glide")
+        .with_app_id("glide")
         .with_inner_size([w, h])
         .with_min_inner_size([40.0, 40.0])
         .with_decorations(false)
@@ -170,54 +170,26 @@ fn gui() -> Result<()> {
         vb = vb.with_position([((sw as f32 - w) / 2.0).max(0.0), 4.0]);
     }
     let opts = eframe::NativeOptions { viewport: vb, renderer: eframe::Renderer::Glow, ..Default::default() };
-    eframe::run_native("Nuvra", opts, Box::new(|cc| Ok(Box::new(ui::NuvraApp::new(cc))))).map_err(|e| anyhow::anyhow!("couldn't open the window: {e}"))
+    eframe::run_native("Glide", opts, Box::new(|cc| Ok(Box::new(ui::GlideApp::new(cc))))).map_err(|e| anyhow::anyhow!("couldn't open the window: {e}"))
 }
 
 fn icon() -> eframe::egui::IconData {
-    eframe::egui::IconData { rgba: cloud_icon(64), width: 64, height: 64 }
+    let rgba = logo_rgba(128);
+    eframe::egui::IconData { rgba, width: 128, height: 128 }
 }
 
-/// The app icon: a soft blue-white cloud with three small voice bars.
-pub fn cloud_icon(n: u32) -> Vec<u8> {
-    let k = n as f32 / 64.0;
-    let puffs = [(22.0, 36.0, 12.0), (32.0, 26.0, 15.0), (44.0, 34.0, 13.0), (32.0, 40.0, 12.0), (14.0, 42.0, 7.0), (51.0, 42.0, 7.0)];
-    let bars = [(26.0, 6.0), (32.0, 11.0), (38.0, 6.0)];
-    let mut rgba = vec![0u8; (n * n * 4) as usize];
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = ((x as f32 + 0.5) / k, (y as f32 + 0.5) / k);
-            // coverage with a one-pixel soft edge
-            let mut cov: f32 = 0.0;
-            for (cx, cy, r) in puffs {
-                let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-                cov = cov.max(((r - d) * k + 0.5).clamp(0.0, 1.0));
-            }
-            if fy > 42.0 && fy < 49.0 && fx > 14.0 && fx < 51.0 {
-                cov = cov.max(((49.0 - fy) * k + 0.5).clamp(0.0, 1.0));
-            }
-            if cov <= 0.0 {
-                continue;
-            }
-            let t = ((fy - 12.0) / 38.0).clamp(0.0, 1.0);
-            let mix = |a: f32, b: f32| a + (b - a) * t;
-            let (mut r, mut g, mut b) = (mix(236.0, 96.0), mix(242.0, 140.0), mix(255.0, 246.0));
-            for (bx, h) in bars {
-                if (fx - bx).abs() < 1.6 && (fy - 36.0).abs() < h / 2.0 {
-                    r = 255.0;
-                    g = 255.0;
-                    b = 255.0;
-                }
-            }
-            let i = ((y * n + x) * 4) as usize;
-            rgba[i..i + 4].copy_from_slice(&[r as u8, g as u8, b as u8, (cov * 255.0) as u8]);
-        }
+/// The Glide logo (a paper plane on a violet-to-cyan tile), as RGBA pixels `n` x `n`.
+pub fn logo_rgba(n: u32) -> Vec<u8> {
+    static LOGO: &[u8] = include_bytes!("../assets/icon-512.png");
+    match image::load_from_memory(LOGO) {
+        Ok(img) => image::imageops::resize(&img.to_rgba8(), n, n, image::imageops::FilterType::Triangle).into_raw(),
+        Err(_) => vec![0; (n * n * 4) as usize],
     }
-    rgba
 }
 
 fn run_cli(task: &str) -> Result<()> {
     if task.trim().is_empty() {
-        anyhow::bail!("give a task, e.g. nuvra run \"open firefox\"");
+        anyhow::bail!("give a task, e.g. glide run \"open firefox\"");
     }
     let s = config::Settings::load();
     keys::set_global(keys::KeyStore::load());
@@ -247,8 +219,8 @@ fn run_cli(task: &str) -> Result<()> {
                 agent::Ev::Status(s) => eprintln!("[{:>5.1}s] … {s}", t0.elapsed().as_secs_f32()),
                 agent::Ev::Step(s) => eprintln!("[{:>5.1}s] → {s}", t0.elapsed().as_secs_f32()),
                 agent::Ev::Progress(s) => eprintln!("[{:>5.1}s] » {s}", t0.elapsed().as_secs_f32()),
-                agent::Ev::Say(s) => println!("[{:>5.1}s] Nuvra: {s}", t0.elapsed().as_secs_f32()),
-                agent::Ev::Ask(s) => println!("[{:>5.1}s] Nuvra asks: {s}", t0.elapsed().as_secs_f32()),
+                agent::Ev::Say(s) => println!("[{:>5.1}s] Glide: {s}", t0.elapsed().as_secs_f32()),
+                agent::Ev::Ask(s) => println!("[{:>5.1}s] Glide asks: {s}", t0.elapsed().as_secs_f32()),
                 agent::Ev::Done(s) => {
                     println!("[{:>5.1}s] done: {s}", t0.elapsed().as_secs_f32());
                     break;

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7C5CFF"/>
+      <stop offset="0.55" stop-color="#4F7BFF"/>
+      <stop offset="1" stop-color="#22D3EE"/>
+    </linearGradient>
+    <radialGradient id="shine" cx="0.28" cy="0.18" r="0.75">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="120" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="120" fill="url(#shine)"/>
+  <path d="M84 404 C 150 404, 196 372, 226 318" fill="none" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="22" stroke-linecap="round"/>
+  <path d="M60 336 C 96 338, 124 326, 146 306" fill="none" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="16" stroke-linecap="round"/>
+  <polygon points="410,112 118,246 236,280" fill="#FFFFFF"/>
+  <polygon points="410,112 236,280 270,404" fill="#E4EAFF"/>
+  <polygon points="236,280 270,404 214,330" fill="#B9C6FF"/>
+</svg>

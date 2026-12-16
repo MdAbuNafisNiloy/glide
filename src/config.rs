@@ -1,4 +1,4 @@
-//! Settings for Nuvra. Stored as TOML next to the keys file.
+//! Settings for Glide. Stored as TOML next to the keys file.
 //! API keys are NOT stored here; see keys.rs.
 
 use serde::{Deserialize, Serialize};
@@ -176,7 +176,7 @@ pub struct Settings {
     pub stream: bool,
     /// See-through "glass" panel (needs a compositor; turn off if it shows a black box).
     pub glass: bool,
-    /// Colour theme: cloud (white, default), midnight, pastel or contrast.
+    /// Colour theme: glide (dark, default), daylight, pastel or contrast.
     pub theme: String,
 }
 
@@ -213,26 +213,26 @@ impl Default for Settings {
             ],
             stream: true,
             glass: true,
-            theme: "cloud".into(),
+            theme: "glide".into(),
         }
     }
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("NUVRA_HOME") {
+    if let Ok(p) = std::env::var("GLIDE_HOME") {
         return PathBuf::from(p);
     }
     #[cfg(windows)]
     {
-        moved(dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Nuvra"), "Glide")
+        moved(dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Glide"), "Nuvra")
     }
     #[cfg(not(windows))]
     {
-        moved(dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("nuvra"), "glide")
+        moved(dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("glide"), "nuvra")
     }
 }
 
-/// The app was called Glide before 0.3.0: carry its settings, keys and voice files over once.
+/// The app was called Nuvra in 0.3.x: carry its settings, keys and voice files over once.
 fn moved(new: PathBuf, old_name: &str) -> PathBuf {
     if !new.exists() {
         let old = new.with_file_name(old_name);
@@ -244,16 +244,16 @@ fn moved(new: PathBuf, old_name: &str) -> PathBuf {
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("NUVRA_HOME") {
+    if let Ok(p) = std::env::var("GLIDE_HOME") {
         return PathBuf::from(p).join("data");
     }
     #[cfg(windows)]
     {
-        moved(dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("Nuvra"), "Glide")
+        moved(dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("Glide"), "Nuvra")
     }
     #[cfg(not(windows))]
     {
-        moved(dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("nuvra"), "glide")
+        moved(dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("glide"), "nuvra")
     }
 }
 

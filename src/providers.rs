@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub const USER_AGENT: &str = concat!("nuvra/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("glide/", env!("CARGO_PKG_VERSION"));
 
 fn p(id: &str, name: &str, wire: Wire, base: &str, models: &[&str]) -> Provider {
     Provider {
@@ -115,7 +115,7 @@ pub fn session_id() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     S.get_or_init(|| {
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        format!("nuvra-{:x}-{}", n, std::process::id())
+        format!("glide-{:x}-{}", n, std::process::id())
     })
 }
 

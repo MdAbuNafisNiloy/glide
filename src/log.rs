@@ -1,4 +1,4 @@
-//! Tiny logger: writes to nuvra.log in the data dir (keys redacted) and keeps
+//! Tiny logger: writes to glide.log in the data dir (keys redacted) and keeps
 //! the last lines in memory for the UI.
 
 use std::io::Write;
@@ -12,10 +12,10 @@ pub fn init(verbose: bool) {
     VERBOSE.store(verbose, std::sync::atomic::Ordering::Relaxed);
     let dir = crate::config::data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let p = dir.join("nuvra.log");
+    let p = dir.join("glide.log");
     // keep the log small: start fresh when it passes 2 MB
     if std::fs::metadata(&p).map(|m| m.len() > 2_000_000).unwrap_or(false) {
-        let _ = std::fs::rename(&p, dir.join("nuvra.log.old"));
+        let _ = std::fs::rename(&p, dir.join("glide.log.old"));
     }
     if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
         *FILE.lock().unwrap() = Some(f);

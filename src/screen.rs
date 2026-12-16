@@ -13,19 +13,19 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
-/// Called before a capture so Nuvra's own overlay can hide itself.
+/// Called before a capture so Glide's own overlay can hide itself.
 pub static HIDE_OVERLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn capture() -> Result<Frame> {
     let mut f = platform::capture()?;
-    // Nuvra's own panel is never part of what the model sees: paint it over.
+    // Glide's own panel is never part of what the model sees: paint it over.
     for (x, y, w, h) in own_rects() {
         mask(&mut f, x, y, w, h);
     }
     Ok(f)
 }
 
-/// Where Nuvra's own windows are on screen right now (physical pixels).
+/// Where Glide's own windows are on screen right now (physical pixels).
 pub fn own_rects() -> Vec<(i32, i32, i32, i32)> {
     let me = crate::wm::own_pid();
     crate::wm::list().into_iter().filter(|w| w.pid == me && w.rect.2 > 0 && w.rect.3 > 0).map(|w| w.rect).collect()
@@ -217,7 +217,7 @@ mod platform {
     }
 
     fn wayland_tool() -> Result<Frame> {
-        let tmp = std::env::temp_dir().join(format!("nuvra-shot-{}.png", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("glide-shot-{}.png", std::process::id()));
         let ok = std::process::Command::new("grim").arg(&tmp).status().map(|s| s.success()).unwrap_or(false)
             || std::process::Command::new("gnome-screenshot").arg("-f").arg(&tmp).status().map(|s| s.success()).unwrap_or(false)
             || std::process::Command::new("spectacle").args(["-b", "-n", "-o"]).arg(&tmp).status().map(|s| s.success()).unwrap_or(false);

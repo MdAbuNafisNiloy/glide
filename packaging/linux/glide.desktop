@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Glide
+GenericName=Voice computer assistant
+Comment=Talk or type, and Glide uses your computer for you
+Exec=glide
+Icon=glide
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=assistant;voice;ai;automation;computer use;
+StartupWMClass=glide

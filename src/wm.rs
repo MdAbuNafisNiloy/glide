@@ -15,7 +15,7 @@ pub fn own_pid() -> u32 {
     std::process::id()
 }
 
-/// Windows other than Nuvra's own.
+/// Windows other than Glide's own.
 pub fn others() -> Vec<Win> {
     list().into_iter().filter(|w| w.pid != own_pid() && !w.title.is_empty()).collect()
 }

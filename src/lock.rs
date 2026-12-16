@@ -1,4 +1,4 @@
-//! Knows when the screen is locked or a password prompt is up, so Nuvra never
+//! Knows when the screen is locked or a password prompt is up, so Glide never
 //! clicks, types or runs anything against a lock screen. It waits instead.
 
 use std::sync::Mutex;

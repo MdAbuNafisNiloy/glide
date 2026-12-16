@@ -131,7 +131,7 @@ struct Obs {
     screen: (u32, u32),
 }
 
-const SYSTEM: &str = r#"You are Nuvra, a fast computer-use agent on the user's {OS} desktop. You act by replying with ONE JSON object and nothing else. Do not use tool calls, function calls, XML, DSML or markdown:
+const SYSTEM: &str = r#"You are Glide, a fast computer-use agent on the user's {OS} desktop. You act by replying with ONE JSON object and nothing else. Do not use tool calls, function calls, XML, DSML or markdown:
 {"say":"<short sentence for the user, or null>","plan":[<actions>],"done":<true if the task is finished once these actions run>,"ask":"<question only if you truly need the user>"}
 
 Actions. All coordinates use the same space as the element list and the image.
@@ -238,7 +238,7 @@ fn run(cx: &mut Ctx, goal: &str) -> Result<String> {
         return Ok("Stopped".into());
     }
 
-    // Bring back the window the user was in before they opened Nuvra.
+    // Bring back the window the user was in before they opened Glide.
     if let Some(w) = cx.sh.target_window.lock().unwrap().take() {
         if w.pid != wm::own_pid() {
             wm::focus(w.id);
@@ -302,7 +302,7 @@ fn looks_like_question(g: &str) -> bool {
 
 fn answer_only(cx: &mut Ctx, goal: &str) -> Result<String> {
     cx.emit(Ev::Status("Thinking".into()));
-    let sys = format!("You are Nuvra, a voice assistant. Answer in at most 3 short sentences, plain words, no markdown.{}", if cx.s.custom_instructions.trim().is_empty() { String::new() } else { format!("\nUser's instructions: {}", cx.s.custom_instructions.trim()) });
+    let sys = format!("You are Glide, a voice assistant. Answer in at most 3 short sentences, plain words, no markdown.{}", if cx.s.custom_instructions.trim().is_empty() { String::new() } else { format!("\nUser's instructions: {}", cx.s.custom_instructions.trim()) });
     let mut said = String::new();
     let r = providers::chat(&cx.s, &cx.s.main, &[Msg::system(sys), Msg::user(goal)], 300, false, &cx.sh.stop, &mut |d| said.push_str(d))?;
     crate::usage::record(false, r.usage);
@@ -636,7 +636,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
             markup_rounds += 1;
             crate::log::warn("model replied with tool-call markup instead of JSON");
             if markup_rounds >= 2 {
-                return Err(anyhow!("The model keeps replying in a format Nuvra can't read. Try another model in Settings."));
+                return Err(anyhow!("The model keeps replying in a format Glide can't read. Try another model in Settings."));
             }
             notes = format!("{already}Your last reply wasn't the JSON object. Reply with the JSON object only, no tool calls or markup.");
             continue;
@@ -676,7 +676,7 @@ fn agent_loop(cx: &mut Ctx, goal: &str, already: &str) -> Result<String> {
                 // the model answered in prose; treat it as the reply
                 let t = plan::clip(&plan::clean_text(final_text.trim()), 300);
                 if t.is_empty() {
-                    return Err(anyhow!("The model sent a reply Nuvra couldn't read."));
+                    return Err(anyhow!("The model sent a reply Glide couldn't read."));
                 }
                 cx.emit(Ev::Say(t.clone()));
                 return Ok(t);
@@ -804,7 +804,7 @@ fn set_cursor(cx: &Ctx, x: i32, y: i32) {
     (cx.notify)();
 }
 
-/// Show Nuvra's pointer moving to (x, y) and give it time to arrive.
+/// Show Glide's pointer moving to (x, y) and give it time to arrive.
 fn glide_to(cx: &Ctx, x: i32, y: i32) {
     set_cursor(cx, x, y);
     let (g, _, _) = cx.s.action_speed.timings();

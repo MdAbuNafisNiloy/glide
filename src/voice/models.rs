@@ -35,7 +35,7 @@ pub fn vosk_lib_path() -> PathBuf {
     // the .deb ships it here
     #[cfg(target_os = "linux")]
     {
-        let p = std::path::Path::new("/usr/lib/nuvra").join(name);
+        let p = std::path::Path::new("/usr/lib/glide").join(name);
         if p.exists() {
             return p;
         }

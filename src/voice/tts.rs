@@ -117,13 +117,13 @@ trait Engine {
 fn make(engine: TtsEngine, voice: &str, rate: f32, speaking: Arc<AtomicBool>) -> Result<Box<dyn Engine>> {
     match engine {
         TtsEngine::Piper => Ok(Box::new(Piper::new(voice, rate, speaking)?)),
-        TtsEngine::System if std::env::var_os("NUVRA_TEST_TTS").is_some() => Ok(Box::new(Silent { speaking })),
+        TtsEngine::System if std::env::var_os("GLIDE_TEST_TTS").is_some() => Ok(Box::new(Silent { speaking })),
         TtsEngine::System => system(rate, speaking),
         TtsEngine::Off => Err(anyhow!("off")),
     }
 }
 
-/// Test voice (NUVRA_TEST_TTS): no sound, but "speaks" for as long as a real
+/// Test voice (GLIDE_TEST_TTS): no sound, but "speaks" for as long as a real
 /// voice would and logs the words, so echo handling can be tested.
 struct Silent {
     speaking: Arc<AtomicBool>,

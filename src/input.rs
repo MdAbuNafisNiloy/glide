@@ -1,5 +1,5 @@
 //! Mouse and keyboard control with adjustable speed. Every synthetic event is
-//! time-stamped so the watcher can tell Nuvra's input from the user's.
+//! time-stamped so the watcher can tell Glide's input from the user's.
 
 use crate::config::ActionSpeed;
 use anyhow::{anyhow, Result};
@@ -56,7 +56,7 @@ impl Input {
         Ok(())
     }
 
-    /// Click at (x, y) without taking the user's pointer away: Nuvra's own
+    /// Click at (x, y) without taking the user's pointer away: Glide's own
     /// pointer shows where it acts, the real one jumps there for the click
     /// and comes straight back.
     pub fn click(&mut self, x: i32, y: i32, button: &str, n: u32) -> Result<()> {

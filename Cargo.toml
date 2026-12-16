@@ -1,16 +1,20 @@
 [package]
-name = "nuvra"
-version = "0.3.0"
+name = "glide"
+version = "0.4.0"
 edition = "2021"
-description = "Nuvra: a fast, cheap, voice-driven computer-use assistant"
+description = "Glide: an open-source, voice-driven assistant that uses your computer for you"
 license = "MIT"
+repository = "https://github.com/MdAbuNafisNiloy/glide"
+homepage = "https://github.com/MdAbuNafisNiloy/glide"
+readme = "README.md"
+build = "build.rs"
 
 [[bin]]
-name = "nuvra"
+name = "glide"
 path = "src/main.rs"
 
 [[bin]]
-name = "nuvra-mock"
+name = "glide-mock"
 path = "src/bin/mock.rs"
 
 [dependencies]
@@ -48,6 +52,33 @@ windows = { version = "0.62", features = [
   "Win32_UI_Input_KeyboardAndMouse", "Win32_Security", "Win32_Security_Cryptography", "Win32_UI_Shell",
   "Win32_Media_Speech", "Win32_UI_HiDpi", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_StationsAndDesktops",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[package.metadata.deb]
+name = "glide"
+maintainer = "Glide contributors <https://github.com/MdAbuNafisNiloy/glide>"
+copyright = "2026, Glide contributors"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+recommends = "speech-dispatcher, at-spi2-core"
+extended-description = """\
+Glide is a small, fast assistant that uses your computer for you. Talk or \
+type, and it opens apps and websites, clicks, types and scrolls, and talks \
+back. Speech recognition runs locally; only the planning goes to the AI \
+provider you choose."""
+assets = [
+  ["target/release/glide", "usr/bin/", "755"],
+  ["target/release/glide-mock", "usr/bin/", "755"],
+  ["packaging/linux/glide.desktop", "usr/share/applications/", "644"],
+  ["assets/icon-64.png", "usr/share/icons/hicolor/64x64/apps/glide.png", "644"],
+  ["assets/icon-128.png", "usr/share/icons/hicolor/128x128/apps/glide.png", "644"],
+  ["assets/icon-256.png", "usr/share/icons/hicolor/256x256/apps/glide.png", "644"],
+  ["assets/icon-512.png", "usr/share/icons/hicolor/512x512/apps/glide.png", "644"],
+  ["README.md", "usr/share/doc/glide/README.md", "644"],
+]
 
 [profile.release]
 opt-level = 3

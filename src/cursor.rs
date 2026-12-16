@@ -1,4 +1,4 @@
-//! Nuvra's own on-screen pointer: a small blue arrow that glides to where the
+//! Glide's own on-screen pointer: a small blue arrow that glides to where the
 //! agent is about to act. It is a tiny shaped window (no full-screen overlay,
 //! no transparency needed), so it never covers or darkens the screen and
 //! clicks pass straight through it.
@@ -28,7 +28,7 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
 }
 
-/// Nuvra the pointer to (x, y) and keep it visible for a few seconds.
+/// Glide the pointer to (x, y) and keep it visible for a few seconds.
 pub fn point(x: i32, y: i32) {
     TX.store(x, Ordering::SeqCst);
     TY.store(y, Ordering::SeqCst);
@@ -57,9 +57,9 @@ fn start() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = std::thread::Builder::new().name("nuvra-cursor".into()).spawn(|| {
+    let _ = std::thread::Builder::new().name("glide-cursor".into()).spawn(|| {
         if let Err(e) = platform::run() {
-            crate::log::warn(&format!("Nuvra pointer unavailable: {e}"));
+            crate::log::warn(&format!("Glide pointer unavailable: {e}"));
         }
     });
 }
@@ -132,7 +132,7 @@ mod platform {
             0,
             &CreateWindowAux::new().background_pixel(white).override_redirect(1).event_mask(EventMask::EXPOSURE),
         )?;
-        c.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"Nuvra pointer")?;
+        c.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"Glide pointer")?;
         let rects = |poly: &[(i32, i32)]| -> Vec<Rectangle> { scanlines(poly).into_iter().map(|(x, y, w)| Rectangle { x: x as i16, y: y as i16, width: w as u16, height: 1 }).collect() };
         c.shape_rectangles(SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, win, 0, 0, &rects(&OUTER))?;
         // clicks go through
@@ -213,13 +213,13 @@ mod platform {
 
     pub fn run() -> Result<()> {
         unsafe {
-            let class = w!("NuvraPointer");
+            let class = w!("GlidePointer");
             let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, ..Default::default() };
             RegisterClassW(&wc);
             let h = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 class,
-                w!("Nuvra pointer"),
+                w!("Glide pointer"),
                 WS_POPUP,
                 -100,
                 -100,
@@ -233,7 +233,7 @@ mod platform {
             let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
             let rgn = CreatePolygonRgn(&OUTER.map(|(x, y)| POINT { x, y }), WINDING);
             SetWindowRgn(h, Some(rgn), true);
-            // keep it out of screenshots Nuvra takes
+            // keep it out of screenshots Glide takes
             let _ = SetWindowDisplayAffinity(h, WINDOW_DISPLAY_AFFINITY(0x11));
             let mut shown = false;
             let mut cur = (-100.0f64, -100.0f64);

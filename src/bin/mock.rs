@@ -1,11 +1,11 @@
-//! nuvra-mock: a fake model server for testing Nuvra with no API key and no cost.
+//! glide-mock: a fake model server for testing Glide with no API key and no cost.
 //! Speaks the OpenAI chat format (streaming and not), OpenAI Decisions and
-//! Gemini Decisions. Its "planner" reads Nuvra's element list and builds a
+//! Gemini Decisions. Its "planner" reads Glide's element list and builds a
 //! plan from simple rules, so a real agent loop can run end to end.
 //!
-//!   nuvra-mock [port]      (default 8787)
+//!   glide-mock [port]      (default 8787)
 //!
-//! Every request is printed with its size so you can see what Nuvra sends.
+//! Every request is printed with its size so you can see what Glide sends.
 
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +15,7 @@ static N: AtomicU64 = AtomicU64::new(0);
 fn main() {
     let port = std::env::args().nth(1).unwrap_or_else(|| "8787".into());
     let server = tiny_http::Server::http(format!("127.0.0.1:{port}")).expect("bind");
-    eprintln!("nuvra-mock listening on http://127.0.0.1:{port}");
+    eprintln!("glide-mock listening on http://127.0.0.1:{port}");
     for mut req in server.incoming_requests() {
         let mut body = String::new();
         let _ = req.as_reader().read_to_string(&mut body);
@@ -100,7 +100,7 @@ fn plan_for(user: &str) -> Value {
     // type text into the first editable field
     let typed_already = user.contains("Already done for the user: Typing");
     if (tl.contains("type") || tl.contains("write") || tl.contains("enter")) && !typed_already {
-        let text = q.first().cloned().unwrap_or_else(|| "hello from Nuvra".into());
+        let text = q.first().cloned().unwrap_or_else(|| "hello from Glide".into());
         if let Some(e) = els.iter().find(|e| matches!(e.role.as_str(), "text" | "entry" | "edit" | "input" | "textbox" | "terminal" | "document")) {
             plan.push(json!({"do":"click","id":e.id}));
         }
@@ -161,8 +161,8 @@ fn as_dsml(v: &Value) -> String {
 fn chat(v: &Value) -> tiny_http::ResponseBox {
     let user = last_user_text(v);
     eprintln!("   observation sent to the model:\n{}", user.lines().map(|l| format!("   | {l}")).collect::<Vec<_>>().join("\n"));
-    let mode = std::env::var("NUVRA_MOCK_MODE").unwrap_or_default();
-    if let Some(ms) = std::env::var("NUVRA_MOCK_DELAY_MS").ok().and_then(|d| d.parse::<u64>().ok()) {
+    let mode = std::env::var("GLIDE_MOCK_MODE").unwrap_or_default();
+    if let Some(ms) = std::env::var("GLIDE_MOCK_DELAY_MS").ok().and_then(|d| d.parse::<u64>().ok()) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     let plan = match mode.as_str() {

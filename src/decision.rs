@@ -114,7 +114,7 @@ fn openai_decide(s: &Settings, input: &str, image: Option<&ImageData>, qs: &[Q])
             }),
         })
         .collect();
-    let body = json!({"model": s.decision.model, "input": input_v, "questions": questions, "prompt_cache_key": "nuvra"});
+    let body = json!({"model": s.decision.model, "input": input_v, "questions": questions, "prompt_cache_key": "glide"});
     let headers = providers::extra_headers(&prov);
     let resp = providers::with_keys(&prov, |key| {
         let mut rb = providers::agent().post(&url).header("content-type", "application/json");

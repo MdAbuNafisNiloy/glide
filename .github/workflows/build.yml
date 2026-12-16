@@ -1,0 +1,122 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (.deb)
+    # built on the older Ubuntu so the .deb also runs on Linux Mint 21 / Ubuntu 22.04
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libx11-dev libxtst-dev libxi-dev \
+            libxrandr-dev libxkbcommon-dev libasound2-dev libdbus-1-dev libxdo-dev \
+            xvfb xdotool imagemagick libgl1-mesa-dri libegl1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - name: Package .deb
+        run: |
+          cargo deb --no-build
+          mkdir -p dist
+          cp target/debian/*.deb dist/
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glide-linux
+          path: dist/*.deb
+      - name: Screenshots
+        continue-on-error: true
+        run: |
+          export GLIDE_HOME="$RUNNER_TEMP/glide-home"
+          mkdir -p "$GLIDE_HOME" shots
+          touch "$GLIDE_HOME/settings.toml"
+          Xvfb :99 -screen 0 1280x800x24 &
+          sleep 2
+          export DISPLAY=:99
+          convert -size 1280x800 gradient:'#3b2f7a'-'#0c5f78' /tmp/bg.png
+          display -window root /tmp/bg.png &
+          sleep 1
+          for v in idle command activity settings; do
+            GLIDE_DEMO=$v ./target/release/glide &
+            pid=$!
+            sleep 6
+            import -window root "shots/$v.png"
+            kill $pid || true
+            sleep 1
+          done
+          ls -la shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: shots/*.png
+          if-no-files-found: ignore
+
+  windows:
+    name: Windows (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Package zip and installer
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          New-Item -ItemType Directory -Force dist/glide | Out-Null
+          Copy-Item target/release/glide.exe dist/glide/
+          Copy-Item target/release/glide-mock.exe dist/glide/
+          Copy-Item README.md, LICENSE dist/glide/
+          Compress-Archive -Path dist/glide/* -DestinationPath "dist/Glide-$v-windows-x64-portable.zip"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$v" "/DSourceDir=$PWD\dist\glide" packaging\windows\glide.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glide-windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: glide-*
+          path: out
+          merge-multiple: true
+      - run: ls -la out
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true
